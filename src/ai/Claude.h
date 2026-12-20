@@ -1,0 +1,89 @@
+#pragma once
+// Natural-language task parsing through the user's own Claude Code CLI ("claude -p"), started on demand.
+// Pebble never reads or stores Claude credentials: the CLI uses its own sign-in. Claude gets no tools,
+// the note is passed as a JSON string value (data, not instructions), and every result is validated here.
+// Only Pebble writes tasks.
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "../model/Tasks.h"
+#include "../store/Db.h"
+
+namespace pebble {
+
+enum class AiError { None, NotInstalled, SignedOut, Limit, Timeout, Failed, BadOutput, Cancelled };
+
+struct AiItem {
+  std::wstring title;
+  std::wstring category;  // as Claude named it; resolved against the live categories when applied
+  bool sure = true;       // false: goes to Inbox
+  bool hasDay = false;
+  int64_t day = 0;
+  bool hasTime = false;
+  int minute = 0;
+};
+
+struct AiResult {
+  AiError error = AiError::None;
+  std::vector<AiItem> items;
+  std::wstring detail;  // short reason for logs and the self-check (never shown raw in the capsule)
+  int ms = 0;
+  std::string raw;  // the CLI's stdout, for the --parse check only
+  int64_t captureId = 0;
+  int id = 0;
+};
+
+constexpr size_t kMaxAiItems = 20;
+
+// Pieces of the request (UTF-8), exposed for tests and the --parse check.
+std::string AiSchema();
+std::string AiSystemPrompt();
+std::string AiRequest(const std::wstring& note, const std::vector<std::wstring>& categories, const LocalTime& now);
+std::string JsonQuote(const std::wstring& s);  // a JSON string literal, UTF-8
+
+// Reads the CLI's --output-format json envelope and validates the structured result.
+AiResult ReadClaudeOutput(const std::string& stdoutUtf8, const LocalTime& now);
+
+// Turns validated items into rows, matching categories by name against the store as it is now.
+// Unsure items and unknown categories go to Inbox. Order is kept (spoken order).
+std::vector<NewTask> ToNewTasks(const std::vector<AiItem>& items, const Store& s);
+
+// Windows command-line quoting for one argument (CommandLineToArgvW rules).
+std::wstring QuoteArg(const std::wstring& a);
+
+// Path of claude.exe (PATH, then %USERPROFILE%\.local\bin), or empty.
+std::wstring FindClaude();
+
+struct AiRunOptions {
+  std::wstring exe;             // claude.exe (or a test double)
+  std::vector<std::wstring> extraArgs;  // tests only: replaces the Claude arguments when non-empty
+  int timeoutMs = 90000;
+  bool keepRaw = false;
+};
+
+class ParseJob {
+ public:
+  static constexpr WPARAM kParsed = 3;  // lParam: AiResult* (the receiver deletes it)
+
+  static std::shared_ptr<ParseJob> Start(HWND notify, UINT msg, int id, int64_t captureId, std::wstring note,
+                                         std::vector<std::wstring> categories, LocalTime now, AiRunOptions opt);
+  static AiResult RunSync(const std::wstring& note, const std::vector<std::wstring>& categories, const LocalTime& now,
+                          const AiRunOptions& opt);
+  void Cancel();  // ends the process; the result arrives as Cancelled
+  ~ParseJob();
+
+ private:
+  AiResult Run(const std::wstring& note, const std::vector<std::wstring>& categories, const LocalTime& now,
+               const AiRunOptions& opt);
+  std::mutex mu_;
+  HANDLE job_ = nullptr;  // Job object holding claude and its children
+  std::atomic<bool> cancelled_{false};
+};
+
+}  // namespace pebble

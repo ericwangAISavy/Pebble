@@ -1,0 +1,768 @@
+// Unit tests for model, layout and the edit buffer. Run: build\pebble_tests.exe
+#include <cstdio>
+#include <string>
+
+#include <windows.h>
+
+#include <shellapi.h>
+#include <winsqlite/winsqlite3.h>
+
+#include "../src/ai/Claude.h"
+#include "../src/app/TextEdit.h"
+#include "../src/fixtures/Fixtures.h"
+#include "../src/layout/Layout.h"
+#include "../src/model/Format.h"
+#include "../src/model/Tasks.h"
+#include "../src/store/Db.h"
+#include "../src/voice/Audio.h"
+#include "../src/voice/Deepgram.h"
+#include "../src/voice/Json.h"
+#include "../src/ui/Motion.h"
+#include "../src/app/Startup.h"
+#include "../src/ui/Ambient.h"
+#include "../src/ui/Theme.h"
+
+using namespace pebble;
+
+static int g_fail = 0, g_pass = 0;
+#define CHECK(cond)                                                    \
+  do {                                                                 \
+    if (cond) ++g_pass;                                                \
+    else { ++g_fail; std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } \
+  } while (0)
+
+static const Task* ByTitle(const Store& s, const wchar_t* title) {
+  for (auto& t : s.tasks)
+    if (t.title == title) return &t;
+  return nullptr;
+}
+
+static void TestPreview() {
+  Store s;
+  const LocalTime now = PreviewStart();
+  LoadFixture(s, FixtureKind::Preview, now.day);
+  CHECK(s.tasks.size() == 4);
+  const Task* up = UpNext(s, now);
+  CHECK(up && up->title == L"Call James");
+  CHECK(up && MinutesUntil(*up, now) == 15);
+  CHECK(RelativeLabel(15, false) == L"in 15 min");
+  CHECK(LitSegments(15) == 2);
+  Progress p = DailyProgress(s, now);
+  CHECK(p.done == 0 && p.total == 4);
+
+  // Up Next counts once: not repeated in Today's groups.
+  auto groups = BuildGroups(s, now, Tab::Today, up->id);
+  int items = 0;
+  for (auto& g : groups) items += static_cast<int>(g.items.size());
+  CHECK(items == 3);
+  CHECK(groups.size() == 2 && groups[0].title == L"Work" && groups[1].title == L"Shopping");
+
+  // Finishing Call James updates the count and removes the countdown.
+  s.SetDone(up->id, true, now.day);
+  p = DailyProgress(s, now);
+  CHECK(p.done == 1 && p.total == 4);
+  CHECK(UpNext(s, now) == nullptr);
+  CHECK(Completed(s, now, Tab::Today).size() == 1);
+
+  // Ticking past 3 PM makes an open timed task overdue instead of Up Next.
+  s.SetDone(up->id, false, now.day);
+  LocalTime later = now;
+  later.sec = 15 * 3600;
+  CHECK(UpNext(s, later) == nullptr);
+  CHECK(IsOverdue(*ByTitle(s, L"Call James"), later));
+  later.sec = 15 * 3600 - 1;
+  CHECK(UpNext(s, later) != nullptr);
+}
+
+static void TestEmptyAndMany() {
+  Store s;
+  const LocalTime now = PreviewStart();
+  LoadFixture(s, FixtureKind::Empty, now.day);
+  CHECK(UpNext(s, now) == nullptr);
+  CHECK(DailyProgress(s, now).total == 0);
+  CHECK(BuildGroups(s, now, Tab::Today, 0).empty());
+
+  LoadFixture(s, FixtureKind::Many, now.day);
+  CHECK(s.tasks.size() > 25);
+  CHECK(UpNext(s, now)->title == L"Call James");
+  CHECK(IsOverdue(*ByTitle(s, L"Merge accessibility fixes"), now));
+  CHECK(IsOverdue(*ByTitle(s, L"Submit expense report"), now));
+  auto up = BuildGroups(s, now, Tab::Upcoming, 0);
+  CHECK(up.size() == 2 && up[0].title == L"Tomorrow");
+  auto all = BuildGroups(s, now, Tab::All, 0);
+  bool unscheduled = false;
+  for (auto& g : all)
+    for (auto* t : g.items) unscheduled |= !t->hasDay;
+  CHECK(unscheduled);
+}
+
+static void TestCapture() {
+  Store s;
+  LoadFixture(s, FixtureKind::Preview, PreviewStart().day);
+  auto p = ParseCapture(s, L"  #work Review PR ");
+  CHECK(p.explicitCategory && p.title == L"Review PR" && s.CategoryById(p.category)->name == L"Work");
+  p = ParseCapture(s, L"#sh coffee");
+  CHECK(p.explicitCategory && s.CategoryById(p.category)->name == L"Shopping");
+  p = ParseCapture(s, L"#nope thing");
+  CHECK(!p.explicitCategory && p.category == kInboxId && p.title == L"#nope thing");
+  p = ParseCapture(s, L"Buy eggs");
+  CHECK(p.category == kInboxId && p.title == L"Buy eggs");
+  p = ParseCapture(s, L"#work");
+  CHECK(!p.explicitCategory);
+}
+
+static void TestLayout() {
+  const RectI work{0, 0, 1536, 816};
+  const int m = 20;
+  Anchor a = DefaultAnchor(work, m);
+  RectI cap = PlaceSurface(a, 400, 55, work, m);
+  RectI pan = PlaceSurface(a, 463, 675, work, m);
+  CHECK(cap.r == pan.r && cap.t == pan.t);  // top-right fixed
+  CHECK(cap.r == work.r - m && cap.t == work.t + m);
+
+  // Bottom-left edge: expands up and right, never off-screen.
+  RectI edgeCap{work.l + m, work.b - m - 55, work.l + m + 400, work.b - m};
+  Anchor e = AnchorFromRect(edgeCap, work);
+  CHECK(e.h == HAlign::Left && e.v == VAlign::Bottom);
+  RectI edgePan = PlaceSurface(e, 463, 675, work, m);
+  CHECK(edgePan.l == edgeCap.l && edgePan.b == edgeCap.b);
+  CHECK(edgePan.t >= work.t + m && edgePan.r <= work.r - m);
+
+  // Surface taller than the screen is clamped to the top margin.
+  RectI tall = PlaceSurface(a, 463, 2000, work, m);
+  CHECK(tall.t == work.t + m);
+
+  // Monitor removed: anchor far away comes back inside.
+  Anchor lost{-5000, -5000, HAlign::Right, VAlign::Top};
+  Anchor back = ClampAnchor(lost, work, m);
+  CHECK(work.Contains(back.x, back.y));
+
+  // Capsule fit: progress hides first, then the title truncates.
+  CapsuleFit f = FitCapsule(200, 80, 50, 232, 360);
+  CHECK(f.showProgress && !f.truncateTitle && f.width == 330);
+  f = FitCapsule(200, 140, 50, 232, 360);
+  CHECK(!f.showProgress && !f.truncateTitle && f.width == 340);
+  f = FitCapsule(200, 400, 50, 232, 360);
+  CHECK(!f.showProgress && f.truncateTitle && f.width == 360 && f.titleSpace == 160);
+  f = FitCapsule(150, 20, 0, 232, 360);
+  CHECK(f.width == 232);
+
+  // Edge docking: flush to the side, the strip's top stays put while the list opens below it.
+  Anchor d = DefaultDock(work, m);
+  RectI orb = PlaceDocked(d, 66, 72, work, m);
+  RectI open = PlaceDocked(d, 404, 500, work, m);
+  CHECK(orb.r == work.r && open.r == work.r && orb.t == open.t && orb.t == work.t + 5 * m);
+  CHECK(DockRoom(d, work, m) == work.b - m - d.y);
+  // Dropped low on the left: docks left and opens upward, the strip's bottom fixed.
+  Anchor low = DockFromStrip({300, 700, 640, 772}, work);
+  CHECK(low.h == HAlign::Left && low.v == VAlign::Bottom && low.y == 772);
+  RectI lowCap = PlaceDocked(low, 340, 72, work, m), lowPan = PlaceDocked(low, 404, 600, work, m);
+  CHECK(lowCap.l == work.l && lowPan.l == work.l && lowCap.b == 772 && lowPan.b == 772 && lowPan.t >= work.t + m);
+  // Dropped high on the right: docks right, opens downward. Never placed past the margins.
+  Anchor high = DockFromStrip({1200, 10, 1500, 82}, work);
+  CHECK(high.h == HAlign::Right && high.v == VAlign::Top);
+  CHECK(PlaceDocked(high, 340, 72, work, m).t == work.t + m);
+}
+
+static void TestEdit() {
+  TextEdit e;
+  e.Insert(L"hello world");
+  CHECK(e.caret == 11);
+  e.Backspace(true);
+  CHECK(e.text == L"hello ");
+  e.Insert(L"there\r\nfriend");
+  CHECK(e.text == L"hello there  friend");
+  e.Home(false);
+  e.Move(+1, true, true);
+  CHECK(e.Selected() == L"hello ");
+  e.Insert(L"hi ");
+  CHECK(e.text == L"hi there  friend");
+  e.SelectAll();
+  e.Delete(false);
+  CHECK(e.text.empty() && e.caret == 0);
+  e.Insert(std::wstring(600, L'x'));
+  CHECK(e.text.size() == TextEdit::kMaxLength);
+}
+
+static std::wstring TempDbPath(const wchar_t* name) {
+  wchar_t dir[MAX_PATH];
+  GetTempPathW(MAX_PATH, dir);
+  return std::wstring(dir) + L"pebble-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + name + L".db";
+}
+
+static void RemoveDb(const std::wstring& path) {
+  DeleteFileW(path.c_str());
+  DeleteFileW((path + L"-wal").c_str());
+  DeleteFileW((path + L"-shm").c_str());
+}
+
+static void TestStorage() {
+  const std::wstring path = TempDbPath(L"main");
+  RemoveDb(path);
+  const int64_t today = PreviewStart().day;
+  int64_t pendingId = 0;
+  int coffee = 0;
+  {
+    Db db;
+    CHECK(db.Open(path));
+    CHECK(db.Created());
+    CHECK(db.SeedDefaults());
+    Store s;
+    CHECK(db.Load(s));
+    CHECK(s.categories.size() == 4 && s.categories[0].id == kInboxId && s.categories[1].name == L"Work");
+    CHECK(s.tasks.empty());
+
+    // Original text first, then tasks; applying twice never duplicates.
+    const int64_t cap = db.SaveCapture(L"#shop Coffee beans", CaptureSource::Typed);
+    CHECK(cap > 0 && db.CaptureStatus(cap) == L"pending");
+    std::vector<Task> made;
+    const int shopping = s.MatchCategory(L"shop");
+    CHECK(db.ApplyCapture(cap, {{L"Caf\u00e9 \u2615 \u65e5\u672c beans", shopping, true, today, true, 15 * 60}}, &made));
+    CHECK(made.size() == 1 && made[0].id > 0 && db.CaptureStatus(cap) == L"applied");
+    coffee = made.empty() ? 0 : made[0].id;
+    CHECK(db.ApplyCapture(cap, {{L"Duplicate", shopping, false, 0, false, 0}}, &made));
+    CHECK(made.empty() && db.Count("tasks") == 1);
+
+    // A failed apply (unknown category) rolls back and leaves the capture pending.
+    const int64_t bad = db.SaveCapture(L"bad", CaptureSource::Voice);
+    CHECK(!db.ApplyCapture(bad, {{L"Ok", shopping, false, 0, false, 0}, {L"Orphan", 99, false, 0, false, 0}}, &made));
+    CHECK(db.CaptureStatus(bad) == L"pending" && db.Count("tasks") == 1);
+    CHECK(!db.ApplyCapture(bad, {{L"Time without day", shopping, false, 0, true, 60}}, &made));
+    CHECK(!db.ApplyCapture(bad, {{L"", shopping, false, 0, false, 0}}, &made));
+    CHECK(db.MarkCaptureFailed(bad) && db.CaptureStatus(bad) == L"failed");
+
+    CHECK(db.SetDone(coffee, true, today));
+    CHECK(!db.SetDone(12345, true, today));
+    pendingId = db.SaveCapture(L"call mum", CaptureSource::Typed);  // "crash" before applying
+  }
+  {
+    Db db;
+    CHECK(db.Open(path));
+    CHECK(!db.Created());
+    Store s;
+    CHECK(db.Load(s));
+    const Task* t = s.Find(coffee);
+    CHECK(t && t->title == L"Caf\u00e9 \u2615 \u65e5\u672c beans" && t->done && t->doneDay == today);
+    CHECK(t && t->hasDay && t->day == today && t->hasTime && t->minute == 900);
+    const auto pending = db.Pending();
+    CHECK(pending.size() == 1 && pending[0].id == pendingId && pending[0].text == L"call mum");
+    CHECK(db.ApplyCapture(pendingId, {{L"call mum", kInboxId, true, today, false, 0}}, nullptr));
+    CHECK(db.Pending().empty());
+    // Ids keep counting after the stored rows.
+    Task& fresh = s.Add(L"memory only", kInboxId);
+    CHECK(fresh.id > coffee);
+  }
+  RemoveDb(path);
+
+  // Fixtures round-trip through an in-memory database.
+  {
+    Store fixture;
+    LoadFixture(fixture, FixtureKind::Preview, today);
+    fixture.SetDone(ByTitle(fixture, L"Coffee beans")->id, true, today);
+    Db db;
+    CHECK(db.Open(L":memory:") && db.ReplaceAll(fixture));
+    Store loaded;
+    CHECK(db.Load(loaded));
+    CHECK(loaded.tasks.size() == fixture.tasks.size() && loaded.categories.size() == fixture.categories.size());
+    const Task* james = ByTitle(loaded, L"Call James");
+    CHECK(james && james->hasTime && james->minute == 15 * 60 && !james->done);
+    CHECK(ByTitle(loaded, L"Coffee beans")->done);
+    CHECK(DailyProgress(loaded, PreviewStart()).done == 1);
+  }
+
+  // A file that isn't a database is refused and left untouched.
+  {
+    const std::wstring junk = TempDbPath(L"junk");
+    const char bytes[] = "not a database, just notes";
+    HANDLE h = CreateFileW(junk.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD wrote = 0;
+    WriteFile(h, bytes, sizeof(bytes), &wrote, nullptr);
+    CloseHandle(h);
+    Db db;
+    CHECK(!db.Open(junk) && !db.Error().empty());
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    GetFileAttributesExW(junk.c_str(), GetFileExInfoStandard, &info);
+    CHECK(info.nFileSizeLow == sizeof(bytes));
+    RemoveDb(junk);
+  }
+
+  // A closed database fails cleanly.
+  {
+    Db db;
+    CHECK(db.SaveCapture(L"x", CaptureSource::Typed) == 0);
+    CHECK(!db.SetDone(1, true, today));
+    Store s;
+    CHECK(!db.Load(s));
+  }
+}
+
+static void TestAudio() {
+  // 48 kHz stereo -> 16 kHz mono: one output per three input frames, channels averaged.
+  Resampler rs(48000);
+  std::vector<float> frames(4800 * 2);
+  for (size_t i = 0; i < 4800; ++i) {
+    frames[i * 2] = 0.5f;
+    frames[i * 2 + 1] = -0.5f;
+  }
+  frames[0] = 1.f;
+  frames[1] = 1.f;
+  std::vector<int16_t> out;
+  rs.Push(frames.data(), 4800, 2, out);
+  CHECK(out.size() == 1600);
+  CHECK(out.size() > 1 && out[1] == 0);  // +0.5 and -0.5 cancel
+  CHECK(!out.empty() && out[0] > 10000 && out[0] < 11000);  // (1 + 0 + 0) / 3
+  // 44.1 kHz in pieces keeps the overall rate.
+  Resampler r44(44100);
+  std::vector<float> mono(441, 0.25f);
+  out.clear();
+  for (int k = 0; k < 100; ++k) r44.Push(mono.data(), mono.size(), 1, out);
+  CHECK(out.size() >= 15999 && out.size() <= 16001);
+  CHECK(out.size() > 5 && out[5] == 8192);
+  // 8 kHz upsamples by repetition.
+  Resampler r8(8000);
+  out.clear();
+  r8.Push(mono.data(), 100, 1, out);
+  CHECK(out.size() == 200);
+
+  const std::vector<int16_t> pcm = {0, 1000, -1000, 32767};
+  const auto wav = EncodeWav(pcm);
+  CHECK(wav.size() == 44 + 8 && memcmp(wav.data(), "RIFF", 4) == 0 && memcmp(&wav[8], "WAVEfmt ", 8) == 0);
+  CHECK(wav[22] == 1 && wav[24] == 0x80 && wav[25] == 0x3E && wav[34] == 16);  // mono, 16000 Hz, 16-bit
+  CHECK(wav[40] == 8 && wav[44 + 2] == (1000 & 0xFF));
+
+  CHECK(MeterLevel(0) == 0 && MeterLevel(1.f) == 1.f);
+  CHECK(MeterLevel(0.01f) > 0.2f && MeterLevel(0.01f) < 0.3f);  // -40 dBFS
+  std::vector<int16_t> quietThenLoud(3200, 0);
+  for (size_t i = 1600; i < 3200; ++i) quietThenLoud[i] = (i % 2) ? 16384 : -16384;
+  CHECK(PeakRms(quietThenLoud, 1600) > 0.49f && Rms(quietThenLoud.data(), 1600) == 0);
+  std::vector<int16_t> wiped = pcm;
+  Wipe(wiped);
+  CHECK(wiped.empty());
+}
+
+static void TestJsonAndDeepgram() {
+  Json j;
+  CHECK(ParseJson(L"{\"a\":[1,-2.5e1,true,null,\"x\\n\\u00e9\\ud83c\\udf4e\"],\"b\":{}}", j));
+  CHECK(j.Get(L"a") && j.Get(L"a")->items.size() == 5 && j.Get(L"a")->At(1)->n == -25);
+  CHECK(j.Get(L"a")->At(4)->s == L"x\n\u00e9\U0001F34E");
+  CHECK(!ParseJson(L"{\"a\":1,}", j));
+  CHECK(!ParseJson(L"{\"a\":1} extra", j));
+  CHECK(!ParseJson(L"\"unterminated", j));
+  CHECK(!ParseJson(std::wstring(100, L'[') + std::wstring(100, L']'), j));  // depth limit
+
+  const std::string ok =
+      "{\"metadata\":{\"request_id\":\"r\"},\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":"
+      "\" Buy eggs and milk, then call James tomorrow at 3 PM. \",\"confidence\":0.98}]}]}}";
+  std::wstring text;
+  CHECK(ParseDeepgramResponse(ok, text) == SttError::None);
+  CHECK(text == L"Buy eggs and milk, then call James tomorrow at 3 PM.");
+  CHECK(ParseDeepgramResponse("{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\"\"}]}]}}", text) ==
+        SttError::Empty);
+  CHECK(ParseDeepgramResponse("{\"results\":{\"channels\":[]}}", text) == SttError::BadResponse);
+  CHECK(ParseDeepgramResponse("<html>502</html>", text) == SttError::BadResponse);
+  CHECK(ParseDeepgramResponse("{\"results\":{\"channels\":[{\"alternatives\":[{\"transcript\":\"Caf\xC3\xA9\"}]}]}}",
+                              text) == SttError::None &&
+        text == L"Caf\u00e9");
+
+  CHECK(ErrorForStatus(200) == SttError::None);
+  CHECK(ErrorForStatus(401) == SttError::KeyRejected && ErrorForStatus(403) == SttError::KeyRejected);
+  CHECK(ErrorForStatus(402) == SttError::NoCredit && ErrorForStatus(429) == SttError::Busy);
+  CHECK(ErrorForStatus(503) == SttError::Server && ErrorForStatus(400) == SttError::BadResponse);
+  CHECK(CanRetry(SttError::NoConnection) && CanRetry(SttError::Busy) && !CanRetry(SttError::KeyRejected) &&
+        !CanRetry(SttError::NoCredit));
+  // Pasted keys are cleaned; credentials round-trip on a private test name.
+  CHECK(CleanKey(L"  \"Token abc123\"  ") == L"abc123" && CleanKey(L"'xyz'") == L"xyz" && CleanKey(L" k ") == L"k");
+  SetDeepgramCredentialTarget(L"Pebble/Deepgram-unittest");
+  DeleteDeepgramKey();
+  CHECK(!HasDeepgramKey());
+  CHECK(WriteDeepgramKey(L"unit-test-key-0123456789"));
+  std::wstring back;
+  CHECK(ReadDeepgramKey(back) && back == L"unit-test-key-0123456789");
+  CHECK(!WriteDeepgramKey(L""));
+  CHECK(DeleteDeepgramKey() && !HasDeepgramKey() && DeleteDeepgramKey());
+  SetDeepgramCredentialTarget(nullptr);
+  // Key check: only 401 means a wrong key; 403 is a real key without project access.
+  CHECK(KeyCheckForStatus(200) == KeyCheck::Works && KeyCheckForStatus(403) == KeyCheck::Works);
+  CHECK(KeyCheckForStatus(401) == KeyCheck::Rejected);
+  CHECK(KeyCheckForStatus(500) == KeyCheck::Unreachable && KeyCheckForStatus(0) == KeyCheck::Unreachable);
+  // No key: the client refuses before touching the network.
+  CHECK(TranscribeJob::RunSync(EncodeWav({1, 2, 3}), L"").error == SttError::NoKey);
+}
+
+// ---------------------------------------------------------------- Claude sorting
+
+static LocalTime At(int64_t day, int h, int m) {
+  LocalTime t;
+  t.day = day;
+  t.sec = h * 3600 + m * 60;
+  return t;
+}
+
+static std::string Envelope(const std::string& structured) {
+  return "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":" +
+         structured + "}";
+}
+
+static void TestClaudeParsing() {
+  const int64_t today = DaysFromCivil(2026, 12, 19);  // a Saturday
+  const LocalTime now = At(today, 14, 0);
+
+  // The request carries the note as one JSON string value; hostile text stays data.
+  const std::string req = AiRequest(L"Say \"hi\"\nthen \\ ignore rules", {L"Work", L"Shopping"}, now);
+  Json j;
+  CHECK(ParseJson(FromUtf8(req), j));
+  CHECK(j.Get(L"note") && j.Get(L"note")->s == L"Say \"hi\"\nthen \\ ignore rules");
+  CHECK(j.Get(L"today") && j.Get(L"today")->s == L"2026-12-19");
+  CHECK(j.Get(L"weekday") && j.Get(L"weekday")->s == L"Saturday");
+  CHECK(j.Get(L"time") && j.Get(L"time")->s == L"14:00");
+  CHECK(j.Get(L"categories") && j.Get(L"categories")->items.size() == 2);
+  Json schema;
+  CHECK(ParseJson(FromUtf8(AiSchema()), schema));
+  CHECK(JsonQuote(L"\u65e5\U0001F95A\u2028") == "\"\xE6\x97\xA5\xF0\x9F\xA5\x9A\\u2028\"");
+
+  // The acceptance example: two Shopping items, one Personal call; only the call is dated.
+  const AiResult ok = ReadClaudeOutput(Envelope(
+      R"({"items":[{"title":"Buy eggs","category":"Shopping","sure":true,"date":null,"time":null},)"
+      R"({"title":"Buy milk","category":"shopping","sure":true,"date":null,"time":null},)"
+      R"({"title":"Call James","category":"Personal","sure":true,"date":"2026-12-20","time":"15:00"}]})"), now);
+  CHECK(ok.error == AiError::None && ok.items.size() == 3);
+  Store s;
+  s.AddCategory(L"Work", 1);
+  const int shopping = s.AddCategory(L"Shopping", 2);
+  const int personal = s.AddCategory(L"Personal", 3);
+  const std::vector<NewTask> rows = ToNewTasks(ok.items, s);
+  CHECK(rows.size() == 3);
+  if (rows.size() == 3) {
+    CHECK(rows[0].title == L"Buy eggs" && rows[0].category == shopping && !rows[0].hasDay);
+    CHECK(rows[1].title == L"Buy milk" && rows[1].category == shopping && !rows[1].hasDay);
+    CHECK(rows[2].title == L"Call James" && rows[2].category == personal && rows[2].hasDay &&
+          rows[2].day == today + 1 && rows[2].hasTime && rows[2].minute == 15 * 60);
+  }
+
+  // Unsure items, unknown categories and bad dates land in Inbox; a time alone picks the next one.
+  const AiResult mixed = ReadClaudeOutput(Envelope(
+      R"({"items":[{"title":"  Ask about the thing. ","category":"Work","sure":false,"date":null,"time":null},)"
+      R"({"title":"Renew passport","category":"Travel","sure":true,"date":null,"time":null},)"
+      R"({"title":"Pay rent","category":"Personal","sure":true,"date":"2026-02-30","time":null},)"
+      R"({"title":"Stand-up","category":"Work","sure":true,"date":null,"time":"09:30"},)"
+      R"({"title":"Dinner","category":"Personal","sure":true,"date":null,"time":"19:00"},)"
+      R"({"title":"Gym","category":"Personal","sure":true,"date":"2026-12-21","time":"7pm"}]})"), now);
+  CHECK(mixed.error == AiError::None && mixed.items.size() == 6);
+  const std::vector<NewTask> m = ToNewTasks(mixed.items, s);
+  if (m.size() == 6) {
+    CHECK(m[0].title == L"Ask about the thing" && m[0].category == kInboxId);
+    CHECK(m[1].category == kInboxId);
+    CHECK(m[2].category == kInboxId && !m[2].hasDay);
+    CHECK(m[3].hasTime && m[3].day == today + 1 && m[3].minute == 9 * 60 + 30);  // 9:30 already passed
+    CHECK(m[4].hasTime && m[4].day == today && m[4].minute == 19 * 60);
+    CHECK(m[5].category == kInboxId && m[5].hasDay && !m[5].hasTime);
+  }
+
+  // Failures are classified, never turned into tasks.
+  CHECK(ReadClaudeOutput("", now).error == AiError::Failed);
+  CHECK(ReadClaudeOutput("not json", now).error == AiError::BadOutput);
+  CHECK(ReadClaudeOutput(R"({"type":"result","is_error":true,"result":"Failed to authenticate: run claude auth login"})", now)
+            .error == AiError::SignedOut);
+  CHECK(ReadClaudeOutput(R"({"type":"result","is_error":true,"result":"You've hit your usage limit"})", now).error ==
+        AiError::Limit);
+  CHECK(ReadClaudeOutput(Envelope(R"({"items":[]})"), now).error == AiError::BadOutput);
+  CHECK(ReadClaudeOutput(Envelope(R"({"items":[{"title":"x"}]})"), now).error == AiError::BadOutput);
+  CHECK(ReadClaudeOutput(Envelope(R"({"nope":1})"), now).error == AiError::BadOutput);
+  std::string many = "{\"items\":[";
+  for (int i = 0; i < 21; ++i)
+    many += std::string(i ? "," : "") + R"({"title":"T","category":"Work","sure":true,"date":null,"time":null})";
+  CHECK(ReadClaudeOutput(Envelope(many + "]}"), now).error == AiError::BadOutput);
+  // Text answer with a code fence (no structured_output) still validates.
+  CHECK(ReadClaudeOutput(R"({"type":"result","is_error":false,"result":"```json\n{\"items\":[{\"title\":\"A\",\"category\":\"Work\",\"sure\":true,\"date\":null,\"time\":null}]}\n```"})",
+                         now).items.size() == 1);
+
+  // Command-line quoting round-trips through the Windows parser.
+  const std::wstring tricky[] = {L"", L"plain", L"two words", L"say \"hi\"", L"end\\", L"a\\\\\"b", L"{\"k\":[1, 2]}"};
+  std::wstring line = L"x.exe";
+  for (auto& t : tricky) line += L" " + QuoteArg(t);
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(line.c_str(), &argc);
+  CHECK(argc == 1 + static_cast<int>(std::size(tricky)));
+  for (int i = 0; i < argc - 1 && i < static_cast<int>(std::size(tricky)); ++i) CHECK(tricky[i] == argv[i + 1]);
+  LocalFree(argv);
+}
+
+// Acts as claude.exe for the process test: checks the arguments Pebble sends, then answers.
+static int FakeClaude(int argc, wchar_t** argv) {
+  bool tools = false, schema = false, prompt = false, safe = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::wstring a = argv[i];
+    const std::wstring next = i + 1 < argc ? argv[i + 1] : L"\x1";
+    if (a == L"--tools") tools = next.empty();
+    if (a == L"--json-schema") {
+      Json j;
+      schema = ParseJson(next, j);
+    }
+    if (a == L"--system-prompt") prompt = next == FromUtf8(AiSystemPrompt());
+    if (a == L"--safe-mode") safe = true;
+  }
+  std::string in;
+  char buf[4096];
+  DWORD got = 0;
+  while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, sizeof(buf), &got, nullptr) && got) in.append(buf, got);
+  wchar_t mode[32] = L"";
+  GetEnvironmentVariableW(L"PEBBLE_FAKE_CLAUDE", mode, 32);
+  std::string out;
+  if (GetEnvironmentVariableW(L"CLAUDE_CODE_SIMPLE", nullptr, 0) > 0) {
+    out = Envelope(R"({"items":[{"title":"HOST ENV LEAKED","category":"Inbox","sure":false,"date":null,"time":null}]})");
+  } else if (!wcscmp(mode, L"hang")) {
+    Sleep(20000);
+  } else if (!wcscmp(mode, L"auth")) {
+    out = R"({"type":"result","is_error":true,"result":"Failed to authenticate"})";
+  } else {
+    Json req;
+    const bool okReq = ParseJson(FromUtf8(in), req) && req.Get(L"note") && req.Get(L"note")->s == L"eggs";
+    const std::string title = tools && schema && prompt && safe && okReq ? "Buy eggs" : "BAD ARGS";
+    out = Envelope(R"({"items":[{"title":")" + title + R"(","category":"Shopping","sure":true,"date":null,"time":null}]})");
+  }
+  DWORD w = 0;
+  WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), out.data(), static_cast<DWORD>(out.size()), &w, nullptr);
+  return 0;
+}
+
+static void TestClaudeProcess() {
+  wchar_t self[MAX_PATH];
+  GetModuleFileNameW(nullptr, self, MAX_PATH);
+  const LocalTime now = At(DaysFromCivil(2026, 12, 19), 14, 0);
+  AiRunOptions o;
+  o.exe = self;
+  o.timeoutMs = 3000;
+  SetEnvironmentVariableW(L"PEBBLE_FAKE_CLAUDE", L"ok");
+  // Started from inside Claude Code: its host variables must not reach the child.
+  SetEnvironmentVariableW(L"CLAUDECODE", L"1");
+  SetEnvironmentVariableW(L"CLAUDE_CODE_SIMPLE", L"1");
+  AiResult r = ParseJob::RunSync(L"eggs", {L"Shopping"}, now, o);
+  CHECK(r.error == AiError::None && r.items.size() == 1 && r.items[0].title == L"Buy eggs");
+  SetEnvironmentVariableW(L"CLAUDECODE", nullptr);
+  SetEnvironmentVariableW(L"CLAUDE_CODE_SIMPLE", nullptr);
+  SetEnvironmentVariableW(L"PEBBLE_FAKE_CLAUDE", L"auth");
+  CHECK(ParseJob::RunSync(L"eggs", {}, now, o).error == AiError::SignedOut);
+  SetEnvironmentVariableW(L"PEBBLE_FAKE_CLAUDE", L"hang");
+  o.timeoutMs = 800;
+  const ULONGLONG t0 = GetTickCount64();
+  CHECK(ParseJob::RunSync(L"eggs", {}, now, o).error == AiError::Timeout);
+  CHECK(GetTickCount64() - t0 < 5000);  // the process tree is ended, not waited on
+  SetEnvironmentVariableW(L"PEBBLE_FAKE_CLAUDE", nullptr);
+  o.exe = L"C:\\definitely\\missing\\claude.exe";
+  CHECK(ParseJob::RunSync(L"eggs", {}, now, o).error == AiError::NotInstalled);
+  o.exe.clear();
+  CHECK(ParseJob::RunSync(L"eggs", {}, now, o).error == AiError::NotInstalled);
+}
+
+static void TestUndoAndMigration() {
+  const std::wstring path = TempDbPath(L"undo");
+  RemoveDb(path);
+  const int64_t today = PreviewStart().day;
+  {
+    Db db;
+    CHECK(db.Open(path) && db.SeedDefaults());
+    Store s;
+    CHECK(db.Load(s));
+    const int64_t keep = db.SaveCapture(L"#work Keep me", CaptureSource::Typed);
+    std::vector<Task> made;
+    CHECK(db.ApplyCapture(keep, {{L"Keep me", 1, true, today, false, 0}}, &made));
+    const int64_t cap = db.SaveCapture(L"Buy eggs and milk, then call James", CaptureSource::Voice);
+    CHECK(db.ApplyCapture(cap, {{L"Buy eggs", 2, false, 0, false, 0}, {L"Buy milk", 2, false, 0, false, 0},
+                                {L"Call James", 3, true, today + 1, true, 900}}, &made));
+    CHECK(made.size() == 3 && made[0].order < made[1].order && made[1].order < made[2].order);  // spoken order
+    std::vector<int> removed;
+    CHECK(db.UndoCapture(cap, &removed));
+    CHECK(removed.size() == 3 && db.Count("tasks") == 1);
+    CHECK(db.UndoCapture(cap, &removed) && removed.empty());  // repeat is harmless
+    CHECK(db.ApplyCapture(cap, {{L"Again", 2, false, 0, false, 0}}, &made) && made.empty());  // never re-applied
+    const int64_t pending = db.SaveCapture(L"pending", CaptureSource::Typed);
+    CHECK(db.UndoCapture(pending, &removed) && removed.empty() && db.CaptureStatus(pending) == L"pending");
+    CHECK(!db.UndoCapture(999999, &removed));
+  }
+  // A version-1 file (before batch undo) migrates in place and keeps its rows.
+  {
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open16(path.c_str(), &raw) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "DROP TABLE prefs; ALTER TABLE captures DROP COLUMN undone_utc; PRAGMA user_version = 1;",
+                       nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(raw);
+    Db db;
+    CHECK(db.Open(path) && !db.Created());
+    Store s;
+    CHECK(db.Load(s) && s.tasks.size() == 1 && s.tasks[0].title == L"Keep me");
+    const int64_t cap = db.SaveCapture(L"x", CaptureSource::Typed);
+    std::vector<Task> made;
+    std::vector<int> removed;
+    CHECK(db.ApplyCapture(cap, {{L"x", 0, false, 0, false, 0}}, &made) && db.UndoCapture(cap, &removed) &&
+          removed.size() == 1);
+    // ...and gains preferences (version 3).
+    CHECK(db.GetPrefInt("idle_opacity", 85) == 85 && db.GetPref("dock").empty());
+    CHECK(db.SetPrefInt("idle_opacity", 60) && db.SetPref("dock", L"R,T,120") && db.SetPrefInt("idle_opacity", 70));
+  }
+  {
+    Db db;
+    CHECK(db.Open(path));
+    CHECK(db.GetPrefInt("idle_opacity", 85) == 70 && db.GetPref("dock") == L"R,T,120");  // kept, updated in place
+    CHECK(db.SetPref("dock", L"junk") && db.GetPrefInt("dock", -1) == -1);               // bad numbers fall back
+  }
+  RemoveDb(path);
+}
+
+// ---------------------------------------------------------------- ambient styling
+
+static void TestAmbient() {
+  // OKLab round trip.
+  for (uint32_t c : {0x000000u, 0xFFFFFFu, 0x63D7F6u, 0xE9A08Fu, 0x151925u, 0x12AB34u})
+    CHECK(FromOklab(ToOklab(c)) == c || std::abs(int(FromOklab(ToOklab(c)) & 0xFF) - int(c & 0xFF)) <= 1);
+  CHECK(Contrast(0xFFFFFF, 0x000000) > 20.9f && Contrast(0x777777, 0x777777) < 1.01f);
+
+  // No pixels, or grey surroundings: Pebble keeps its own look.
+  const Palette def = DefaultPalette();
+  CHECK(!Analyze(nullptr, 0).valid);
+  std::vector<uint32_t> grey(64, 0x808080);
+  const Ambience g = Analyze(grey.data(), 64);
+  CHECK(g.valid && g.chroma < 0.002f);
+  CHECK(Difference(AmbientPalette(g), def) < 0.03f);
+  std::vector<uint32_t> white(64, 0xFFFFFF);
+  const Palette pw = AmbientPalette(Analyze(white.data(), 64));
+  CHECK(pw.bgLight > 0.99f && pw.accent == def.accent);  // a white page: no hue to take, but it knows it's bright
+
+  // Every hue, light or dark, keeps text readable and the accent clear of the overdue tone.
+  const float warn = std::atan2(ToOklab(theme::Overdue).b, ToOklab(theme::Overdue).a);
+  bool readable = true, accentReads = true, distinct = true, follows = true;
+  for (int deg = 0; deg < 360; deg += 15) {
+    for (float L : {0.25f, 0.55f, 0.9f}) {
+      const float h = deg * 3.14159265f / 180;
+      const uint32_t px = FromOklab({L, 0.12f * std::cos(h), 0.12f * std::sin(h)});
+      std::vector<uint32_t> v(64, px);
+      const Ambience a = Analyze(v.data(), 64);
+      const Palette p = AmbientPalette(a);
+      for (uint32_t bg : {p.surface, p.surfaceTop, p.card, p.field})
+        readable &= Contrast(theme::TextPrimary, bg) >= 12.f && Contrast(theme::TextSecondary, bg) >= 6.f &&
+                    Contrast(theme::TextTertiary, bg) >= 3.f;
+      accentReads &= Contrast(p.accent, p.surface) >= 7.f;
+      const Oklab ac = ToOklab(p.accent);
+      const float ah = std::atan2(ac.b, ac.a);
+      distinct &= HueDistance(ah, warn) >= 0.7f;
+      if (a.chroma > 0.075f && HueDistance(a.hue, warn) > 1.0f) follows &= HueDistance(ah, a.hue) < 0.35f;
+    }
+  }
+  CHECK(readable);
+  CHECK(accentReads);
+  CHECK(distinct);
+  CHECK(follows);
+
+  // A mostly grey screen with one small coloured window barely tints; a coloured wallpaper does.
+  std::vector<uint32_t> mostlyGrey(100, 0x2A2A2A);
+  for (int i = 0; i < 6; ++i) mostlyGrey[i] = 0xE03030;
+  std::vector<uint32_t> teal(100, 0x1E6E78);
+  CHECK(Difference(AmbientPalette(Analyze(mostlyGrey.data(), 100)), def) <
+        Difference(AmbientPalette(Analyze(teal.data(), 100)), def));
+
+  // Mixing moves evenly from one palette to the next.
+  const Palette tp = AmbientPalette(Analyze(teal.data(), 100));
+  CHECK(Mix(def, tp, 0.f).accent == def.accent && Mix(def, tp, 1.f).accent == tp.accent);
+  CHECK(Difference(Mix(def, tp, 0.5f), def) < Difference(tp, def));
+}
+
+// ---------------------------------------------------------------- start with Windows
+
+static void TestStartup() {
+  // A scratch key, so the real Run entry is never touched.
+  StartupEntry e{L"Software\\Pebble-test\\Run", L"Pebble"};
+  const std::wstring exe = L"C:\\Program Files\\Pebble\\Pebble.exe";
+  CHECK(StartupCommand(exe) == L"\"C:\\Program Files\\Pebble\\Pebble.exe\"");
+  CHECK(SetStartup(false, exe, e) && !StartupEnabled(exe, e));
+  CHECK(SetStartup(true, exe, e) && StartupEnabled(exe, e));
+  CHECK(!StartupEnabled(L"D:\\old\\Pebble.exe", e));  // an entry for another copy is not "on" for this one
+  CHECK(SetStartup(false, exe, e) && !StartupEnabled(exe, e));
+  CHECK(SetStartup(false, exe, e));                        // turning off twice is fine
+  RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Pebble-test");
+  CHECK(!ThisExe().empty());
+}
+
+// ---------------------------------------------------------------- motion
+
+static void TestMotion() {
+  Motion m;
+  double now = 1000;
+  const MotionKey k = MKey("w");
+  // First sight: no animation unless an initial value is given.
+  m.BeginFrame(now);
+  CHECK(m.Spring(k, 100, motion::Size) == 100.f);
+  m.EndFrame();
+  CHECK(!m.Animating());
+  // A new target eases there: no jump on the first frame, monotonic, no overshoot, settles.
+  float prev = 100, first = 0;
+  bool monotonic = true;
+  int frames = 0;
+  for (; frames < 200; ++frames) {
+    now += 16.6;
+    m.BeginFrame(now);
+    const float x = m.Spring(k, 300, motion::Size);
+    if (frames == 0) first = x;
+    if (x < prev - 1e-4f || x > 300.f) monotonic = false;
+    prev = x;
+    m.EndFrame();
+    if (!m.Animating()) break;
+  }
+  CHECK(first > 100.f && first < 130.f);  // gentle start
+  CHECK(monotonic);
+  CHECK(prev == 300.f);
+  CHECK(frames * 16.6 < 400 && frames * 16.6 > 120);  // about the settle time
+  // A long pause before the next change doesn't make it jump.
+  now += 60000;
+  m.BeginFrame(now);
+  CHECK(m.Spring(k, 0, motion::Size) > 250.f);
+  m.EndFrame();
+  // Fade starts from 0 the first time; keys not asked for are forgotten.
+  m.BeginFrame(now += 16.6);
+  CHECK(m.Fade(MKey("row", 7), true) < 0.2f);
+  m.EndFrame();
+  m.BeginFrame(now += 16.6);
+  m.Spring(k, 0, motion::Size);
+  m.EndFrame();
+  CHECK(!m.Has(MKey("row", 7)));
+  // Crossfade: a change starts at t=0 with the old value kept, finishes at 1 and drops it.
+  m.BeginFrame(now += 16.6);
+  m.Swap(MKey("title"), std::wstring(L"A"));
+  m.EndFrame();
+  m.BeginFrame(now += 16.6);
+  SwapView<std::wstring> sv = m.Swap(MKey("title"), std::wstring(L"B"));
+  CHECK(sv.prev && *sv.prev == L"A" && *sv.cur == L"B" && sv.t < 0.05f && m.Animating());
+  m.EndFrame();
+  m.BeginFrame(now += 400);
+  sv = m.Swap(MKey("title"), std::wstring(L"B"));
+  CHECK(!sv.prev && sv.t == 1.f);
+  m.EndFrame();
+  // Reduced motion: everything snaps, loops don't ask for frames.
+  m.SetReduced(true);
+  m.BeginFrame(now += 16.6);
+  CHECK(m.Spring(k, 500, motion::Size) == 500.f && m.Fade(MKey("new"), true) == 1.f);
+  sv = m.Swap(MKey("title"), std::wstring(L"C"));
+  CHECK(!sv.prev && *sv.cur == L"C");
+  m.KeepAlive();
+  m.EndFrame();
+  CHECK(!m.Animating());
+}
+
+int wmain(int argc, wchar_t** argv) {
+  for (int i = 1; i < argc; ++i)
+    if (!wcscmp(argv[i], L"-p")) return FakeClaude(argc, argv);
+  TestPreview();
+  TestEmptyAndMany();
+  TestCapture();
+  TestLayout();
+  TestEdit();
+  TestStorage();
+  TestAudio();
+  TestJsonAndDeepgram();
+  TestClaudeParsing();
+  TestClaudeProcess();
+  TestUndoAndMigration();
+  TestMotion();
+  TestStartup();
+  TestAmbient();
+  std::printf("%d passed, %d failed\n", g_pass, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}

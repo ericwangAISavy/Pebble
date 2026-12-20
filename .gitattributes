@@ -1,0 +1,4 @@
+# Store text with LF in the repo; check out with Windows line endings.
+* text=auto
+*.ps1 text eol=crlf
+*.png binary
