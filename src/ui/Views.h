@@ -71,7 +71,8 @@ struct UiState {
   bool titleTruncated = false;
   bool progressShown = false;
   bool orbShown = false;     // resting as the orb this frame
-  Act pressAct = Act::None;  // the control held down right now
+  Act pressAct = Act::None;
+  float detach = 0;          // 0 docked .. 1 lifted off the edge (dragged): the edge end rounds off  // the control held down right now
   int identity = 0;          // Identity: the engine the orb shows (see DrawIdentity)
   int viewLeft = 0;          // open tasks in the list's current view ("4 left")
   std::wstring capsuleTitle, capsuleTime;

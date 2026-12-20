@@ -431,6 +431,29 @@ int SelfTest::Run() {
   Click(Find(Act::Surface));
   Check(!a_.ui_.tucked && !a_.ui_.orbShown && a_.visual_ == cap, "clicking the orb brings the capsule back");
 
+  // Dragged off the edge, the capsule's docked end closes into a rounded cap with its shadow; dropped,
+  // it glides back and melts into the edge again.
+  {
+    const RectI home = a_.visual_;
+    const int away = static_cast<int>(std::lround(140 * a_.scale_));
+    a_.dragging_ = true;
+    a_.dragLeft_ = a_.anchor_.h == HAlign::Right ? home.l - away : home.l + away;
+    a_.Render();
+    Pump(300);
+    Check(a_.ui_.detach > 0.98f && a_.visual_.l != home.l, "drag: off the edge, the docked end rounds off",
+          std::to_wstring(a_.ui_.detach));
+    const int pad = static_cast<int>(std::lround(40 * a_.scale_));
+    RECT area{a_.visual_.l - pad, a_.visual_.t - pad, a_.visual_.r + pad, a_.visual_.b + pad};
+    Capture(L"05g-drag-lifted", &area, 0);
+    a_.dragging_ = false;
+    a_.Render();
+    Pump(140);
+    Capture(L"05h-drag-returning", nullptr, 0);
+    Pump(1200);
+    Check(a_.ui_.detach < 0.02f && a_.visual_ == home, "drag: dropped, it glides back and joins the edge",
+          std::to_wstring(a_.ui_.detach));
+  }
+
   // 6. Global shortcut -> capture -> Enter saves and returns focus.
   SetForegroundWindow(dummy_);
   Pump(150);

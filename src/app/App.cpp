@@ -424,6 +424,9 @@ void App::Render() {
     dx = motion_.Spring(MKey("dock.dx"), 0.f, motion::Dock);
     dy = motion_.Spring(MKey("dock.dy"), 0.f, motion::Dock);
   }
+  // Off the edge, the docked end closes into a rounded cap with its own shadow; it melts back into
+  // the edge as Pebble arrives there.
+  ui_.detach = motion_.Fade(MKey("detach"), dragging_ || std::abs(dx) > 2.f * scale_, 150.f);
   const int ix = static_cast<int>(std::lround(dx)), iy = static_cast<int>(std::lround(dy));
   visual_ = {docked.l + ix, docked.t + iy, docked.r + ix, docked.b + iy};
   padPx_ = static_cast<int>(std::lround(theme::ShadowPad * scale_));

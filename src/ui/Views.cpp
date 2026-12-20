@@ -1017,10 +1017,13 @@ void DrawSurface(ViewCtx& c, D2D1_SIZE_F body, D2D1_SIZE_F target, bool dockRigh
   const bool panel = ui.mode == Mode::Panel;
   const bool orb = ui.orbShown;
 
-  // Nothing is drawn past the docked edge: the bodies run into it.
+  // Docked, nothing is drawn past the edge: the bodies run into it. Lifted off it (dragged), their
+  // edge end pulls in to a rounded cap and the shadow wraps around it.
   const float pad = ShadowPad;
-  g.Rt()->PushAxisAlignedClip(dockRight ? R(-pad, -pad, body.width, body.height + pad)
-                                        : R(0, -pad, body.width + pad, body.height + pad),
+  const float lift = ui.detach;
+  const float bleed = Lerp(kBleed, -1.f, lift);  // how far the bodies run past the edge
+  g.Rt()->PushAxisAlignedClip(dockRight ? R(-pad, -pad, body.width + pad * lift, body.height + pad)
+                                        : R(-pad * lift, -pad, body.width + pad, body.height + pad),
                               D2D1_ANTIALIAS_MODE_ALIASED);
 
   // The list card unfolds from under the strip; its content keeps the settled layout, pinned to the
@@ -1032,8 +1035,8 @@ void DrawSurface(ViewCtx& c, D2D1_SIZE_F body, D2D1_SIZE_F target, bool dockRigh
   if (room > 1.f && settledH > 1.f && (panel || panelA > 0.01f)) {
     const float PW = PanelW - PanelInset;
     const float x0 = dockRight ? body.width - PW : 0;
-    const D2D1_RECT_F card = opensUp ? R(dockRight ? x0 : -kBleed, 0, dockRight ? body.width + kBleed : PW, geo.stripTop + 14)
-                                     : R(dockRight ? x0 : -kBleed, StripH - 14, dockRight ? body.width + kBleed : PW, body.height);
+    const D2D1_RECT_F card = opensUp ? R(dockRight ? x0 : -bleed, 0, dockRight ? body.width + bleed : PW, geo.stripTop + 14)
+                                     : R(dockRight ? x0 : -bleed, StripH - 14, dockRight ? body.width + bleed : PW, body.height);
     DrawBody(c, card, 18, 0.f, std::min(1.f, room / 24.f));
     const float contentTop = opensUp ? geo.stripTop - 2 - settledH : StripH + 2;
     ComPtr<ID2D1RoundedRectangleGeometry> mask;
@@ -1070,7 +1073,7 @@ void DrawSurface(ViewCtx& c, D2D1_SIZE_F body, D2D1_SIZE_F target, bool dockRigh
   AddHit(c, R(0, geo.stripTop, body.width, geo.stripTop + StripH), Act::Surface, 0, false,
          orb ? L"Show Pebble" : L"Open Pebble");
   const bool accent = ui.mode == Mode::Capture && ui.active && (ui.fieldFocused || ui.voice != Voice::Off);
-  DrawBody(c, geo.Span(Lerp(kPillFree, kOrbPillFree, k), -kBleed, sy - PillH / 2, sy + PillH / 2), PillH / 2,
+  DrawBody(c, geo.Span(Lerp(kPillFree, kOrbPillFree, k), -bleed, sy - PillH / 2, sy + PillH / 2), PillH / 2,
            c.m.Fade(MKey("body.accent"), accent, motion::Hover));
   if (orb) {
     const float h = c.m.Fade(MKey("hov.orb"), ui.hoverAct == Act::Surface, motion::Hover);
