@@ -19,6 +19,7 @@
 #include "../src/voice/Json.h"
 #include "../src/ui/Motion.h"
 #include "../src/app/Startup.h"
+#include "../src/app/Update.h"
 #include "../src/ui/Ambient.h"
 #include "../src/ui/Theme.h"
 
@@ -768,6 +769,86 @@ static void TestMotion() {
   CHECK(!m.Animating());
 }
 
+void TestUpdate() {
+  // Versions
+  CHECK(CompareVersions(L"v0.2.0", L"0.1.0") == 1);
+  CHECK(CompareVersions(L"0.1.0", L"v0.1.0") == 0);
+  CHECK(CompareVersions(L"0.1", L"0.1.0") == 0);
+  CHECK(CompareVersions(L"0.9.0", L"0.10.0") == -1);
+  CHECK(CompareVersions(L"1.0.0-beta", L"1.0.0") == 0);
+  CHECK(CompareVersions(L"garbage", L"0.0.1") == -1);
+
+  // GitHub's release response
+  const std::wstring hex(64, L'a');
+  auto rel = [&](const std::wstring& extra, const std::wstring& asset) {
+    return L"{\"tag_name\":\"v0.3.1\",\"draft\":false,\"prerelease\":false" + extra + L",\"assets\":[" + asset + L"]}";
+  };
+  const std::wstring good =
+      L"{\"name\":\"Pebble.exe\",\"size\":811008,\"digest\":\"sha256:" + hex +
+      L"\",\"browser_download_url\":\"https://github.com/ericwangAISavy/Pebble/releases/download/v0.3.1/Pebble.exe\"}";
+  ReleaseInfo r;
+  CHECK(ParseRelease(rel(L"", good), r) && r.version == L"0.3.1" && r.size == 811008 && r.sha256 == std::string(64, 'a'));
+  CHECK(!ParseRelease(L"{\"tag_name\":\"v0.3.1\",\"draft\":true,\"assets\":[" + good + L"]}", r));  // drafts ignored
+  CHECK(!ParseRelease(L"{\"tag_name\":\"v0.3.1\",\"prerelease\":true,\"assets\":[" + good + L"]}", r));
+  CHECK(!ParseRelease(rel(L"", L"{\"name\":\"Other.exe\",\"size\":5000,\"digest\":\"sha256:" + hex +
+                                   L"\",\"browser_download_url\":\"https://github.com/ericwangAISavy/Pebble/releases/download/v0.3.1/Other.exe\"}"),
+                      r));  // no Pebble.exe
+  std::wstring elsewhere = good;
+  elsewhere.replace(elsewhere.find(L"https://github.com/ericwangAISavy"), 33, L"https://evil.example.com/x/yyyyyy");
+  CHECK(!ParseRelease(rel(L"", elsewhere), r));  // only from this repository's releases
+  std::wstring nodigest = good;
+  nodigest.replace(nodigest.find(L"sha256:"), 7, L"md5:xx");
+  CHECK(!ParseRelease(rel(L"", nodigest), r));  // no checksum, no update
+  CHECK(!ParseRelease(L"not json", r));
+
+  // Checksums and executables
+  const std::string abc = "abc";
+  CHECK(Sha256Hex(std::vector<uint8_t>(abc.begin(), abc.end())) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  std::vector<uint8_t> pe(0x100, 0);
+  pe[0] = 'M';
+  pe[1] = 'Z';
+  pe[0x3C] = 0x80;
+  pe[0x80] = 'P';
+  pe[0x81] = 'E';
+  CHECK(LooksLikeExe(pe));
+  pe[0x81] = 'X';
+  CHECK(!LooksLikeExe(pe));
+
+  // Swapping the exe: the running copy moves aside, the new one takes its place; a failure rolls back.
+  wchar_t tmp[MAX_PATH];
+  GetTempPathW(MAX_PATH, tmp);
+  const std::wstring dir = std::wstring(tmp) + L"pebble-update-test";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  const std::wstring exe = dir + L"\\Pebble.exe", staged = dir + L"\\Pebble-0.3.1.exe";
+  auto write = [](const std::wstring& p, const char* text) {
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD n = 0;
+    WriteFile(h, text, static_cast<DWORD>(strlen(text)), &n, nullptr);
+    CloseHandle(h);
+  };
+  auto read = [](const std::wstring& p) {
+    std::string out(64, '\0');
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::string("<none>");
+    DWORD n = 0;
+    ReadFile(h, out.data(), 64, &n, nullptr);
+    CloseHandle(h);
+    out.resize(n);
+    return out;
+  };
+  write(exe, "old");
+  write(staged, "new");
+  CHECK(InstallStaged(staged, exe) && read(exe) == "new" && read(exe + L".old") == "old" && read(staged) == "<none>");
+  RemoveOldCopy(exe);
+  CHECK(read(exe + L".old") == "<none>");
+  std::wstring err;
+  CHECK(!InstallStaged(dir + L"\\missing.exe", exe, &err) && read(exe) == "new" && !err.empty());  // rolled back
+  DeleteFileW(exe.c_str());
+  DeleteFileW((exe + L".old").c_str());
+  RemoveDirectoryW(dir.c_str());
+}
+
 int wmain(int argc, wchar_t** argv) {
   for (int i = 1; i < argc; ++i)
     if (!wcscmp(argv[i], L"-p")) return FakeClaude(argc, argv);
@@ -786,6 +867,7 @@ int wmain(int argc, wchar_t** argv) {
   TestStartup();
   TestAmbient();
   TestAiSetup();
+  TestUpdate();
   std::printf("%d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

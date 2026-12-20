@@ -431,6 +431,19 @@ int SelfTest::Run() {
   Click(Find(Act::Surface));
   Check(!a_.ui_.tucked && !a_.ui_.orbShown && a_.visual_ == cap, "clicking the orb brings the capsule back");
 
+  // An installed update waits until Pebble is resting and untouched for a while before restarting.
+  {
+    a_.engagedAt_ = a_.motion_.Now();
+    Check(!a_.IdleForRestart(), "update: no restart while you've just used Pebble");
+    a_.engagedAt_ = a_.motion_.Now() - 3 * 60 * 1000;
+    a_.ui_.hoverAct = Act::None;
+    Check(a_.IdleForRestart(), "update: restarts once Pebble has been left alone");
+    a_.ui_.mode = Mode::Capture;
+    Check(!a_.IdleForRestart(), "update: never restarts in the middle of a capture");
+    a_.ui_.mode = Mode::Capsule;
+    a_.engagedAt_ = a_.motion_.Now();
+  }
+
   // Dragged off the edge, the capsule's docked end closes into a rounded cap with its shadow; dropped,
   // it glides back and melts into the edge again.
   {
@@ -677,6 +690,10 @@ int SelfTest::Run() {
     Check(!a_.ambientOn_ && !a_.settings_.ambient, "Match my background turns off from Settings");
     SendMessageW(sw, WM_COMMAND, MAKEWPARAM(106, BN_CLICKED), reinterpret_cast<LPARAM>(a_.settings_.ambientSwitch()));
     Check(a_.ambientOn_, "...and back on");
+    SendMessageW(sw, WM_COMMAND, MAKEWPARAM(108, BN_CLICKED), reinterpret_cast<LPARAM>(a_.settings_.updateSwitch()));
+    Check(!a_.autoUpdate_ && !a_.settings_.autoUpdate, "Keep Pebble up to date turns off from Settings");
+    SendMessageW(sw, WM_COMMAND, MAKEWPARAM(108, BN_CLICKED), reinterpret_cast<LPARAM>(a_.settings_.updateSwitch()));
+    Check(a_.autoUpdate_, "...and back on");
     a_.settings_.ShowPage(SettingsWindow::kVoice);
     SetWindowTextW(a_.settings_.edit(), L"not a key");
     SendMessageW(sw, WM_COMMAND, IDOK, 0);

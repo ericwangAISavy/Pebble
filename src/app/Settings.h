@@ -29,9 +29,11 @@ class SettingsWindow {
   bool opacityLocked = false;   // Windows asks for no transparency: the slider is off
   bool startup = false;         // starts when you sign in to Windows
   bool ambient = true;          // match the background behind Pebble
+  bool autoUpdate = true;       // install new versions from GitHub by itself
   std::function<void(int percent, bool done)> onOpacity;  // live while dragging; done on release
   std::function<bool(bool on)> onStartup;                // returns the state that took effect
   std::function<void(bool on)> onAmbient;
+  std::function<void(bool on)> onAutoUpdate;
   std::function<void(const EngineStatus& claude)> onAiStatus;  // each finished AI check
 
   // For the self-test.
@@ -41,6 +43,7 @@ class SettingsWindow {
   HWND slider() const { return slider_; }
   HWND startupSwitch() const { return switch_; }
   HWND ambientSwitch() const { return ambSwitch_; }
+  HWND updateSwitch() const { return updSwitch_; }
   std::wstring StatusText() const { return status_; }
   int page() const { return page_; }
   void ShowPage(int page);
@@ -77,7 +80,8 @@ class SettingsWindow {
        resultLabel_ = nullptr, remove_ = nullptr, close_ = nullptr, save_ = nullptr;
   HWND appearance_ = nullptr, opacityLabel_ = nullptr, opacityValue_ = nullptr, slider_ = nullptr,
        opacityNote_ = nullptr, startupTitle_ = nullptr, startupLabel_ = nullptr, switch_ = nullptr,
-       ambLabel_ = nullptr, ambNote_ = nullptr, ambSwitch_ = nullptr;
+       ambLabel_ = nullptr, ambNote_ = nullptr, ambSwitch_ = nullptr, updLabel_ = nullptr, updNote_ = nullptr,
+       updSwitch_ = nullptr;
   HWND tabs_[3] = {};
   HWND aiTitle_ = nullptr, aiDesc_ = nullptr, aiStatus_ = nullptr, aiDetail_ = nullptr, aiCheck_ = nullptr,
        aiSignIn_ = nullptr, aiLink_ = nullptr, codexTitle_ = nullptr, codexStatus_ = nullptr;

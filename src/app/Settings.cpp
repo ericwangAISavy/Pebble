@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../ui/Theme.h"
+#include "Version.h"
 #include "../voice/Audio.h"
 #include "../voice/Deepgram.h"
 
@@ -27,9 +28,9 @@ constexpr UINT WM_APP_CHECKED = WM_APP + 1;
 constexpr UINT WM_APP_AI = WM_APP + 2;        // wp: generation, lp: EngineStatus[2] (receiver deletes)
 constexpr UINT WM_APP_SIGNED_IN = WM_APP + 3; // the sign-in window closed
 constexpr int kIdRemove = 101, kIdLink = 102, kIdSlider = 103, kIdSwitch = 104, kIdStartupLabel = 105, kIdAmbSwitch = 106,
-              kIdAmbLabel = 107, kIdTab = 110 /*110..112*/, kIdAiCheck = 120, kIdAiSignIn = 121, kIdAiLink = 122;
+              kIdAmbLabel = 107, kIdUpdSwitch = 108, kIdUpdLabel = 109, kIdTab = 110 /*110..112*/, kIdAiCheck = 120, kIdAiSignIn = 121, kIdAiLink = 122;
 constexpr int kNotChecked = 99;
-constexpr float kW = 460, kH = 448, kPad = 24;
+constexpr float kW = 460, kH = 480, kPad = 24;
 constexpr float kTop = 66;  // pages start below the tabs
 constexpr wchar_t kClass[] = L"PebbleSettings";
 constexpr wchar_t kConsoleUrl[] = L"https://console.deepgram.com/";
@@ -253,6 +254,9 @@ void SettingsWindow::Create(HWND owner) {
   ambLabel_ = make(L"STATIC", L"Match my background", SS_LEFT | SS_NOTIFY, kIdAmbLabel);
   ambNote_ = make(L"STATIC", L"Pebble takes on the colours around it. Text stays readable.", SS_LEFT, 0);
   ambSwitch_ = make(L"BUTTON", L"Match my background", WS_TABSTOP | BS_OWNERDRAW, kIdAmbSwitch);
+  updLabel_ = make(L"STATIC", L"Keep Pebble up to date", SS_LEFT | SS_NOTIFY, kIdUpdLabel);
+  updNote_ = make(L"STATIC", L"Version " PEBBLE_VERSION L". Updates install while you\u2019re away from Pebble.", SS_LEFT, 0);
+  updSwitch_ = make(L"BUTTON", L"Keep Pebble up to date", WS_TABSTOP | BS_OWNERDRAW, kIdUpdSwitch);
   switch_ = make(L"BUTTON", L"Start with Windows", WS_TABSTOP | BS_OWNERDRAW, kIdSwitch);
   for (int i = 0; i < 3; ++i) tabs_[i] = make(L"BUTTON", kTabNames[i], WS_TABSTOP | BS_OWNERDRAW, kIdTab + i);
   aiTitle_ = make(L"STATIC", L"Task sorting", SS_LEFT, 0);
@@ -284,7 +288,7 @@ void SettingsWindow::Create(HWND owner) {
   SetWindowTheme(edit_, L"DarkMode_CFD", nullptr);
   for (HWND b : {remove_, close_, aiCheck_, aiSignIn_}) SetWindowTheme(b, L"DarkMode_Explorer", nullptr);
   pages_[kGeneral] = {appearance_, opacityLabel_, opacityValue_, slider_, opacityNote_, ambLabel_, ambSwitch_, ambNote_,
-                      startupTitle_, startupLabel_, switch_};
+                      startupTitle_, startupLabel_, switch_, updLabel_, updSwitch_, updNote_};
   pages_[kVoice] = {title_, desc_, statusLabel_, link_, edit_, remove_, save_};
   pages_[kAi] = {aiTitle_, aiDesc_, aiStatus_, aiDetail_, aiCheck_, codexTitle_, codexStatus_};
   ShowWindow(aiSignIn_, SW_HIDE);  // shown by ShowAi only when there is something to sign in to
@@ -323,6 +327,8 @@ void SettingsWindow::MakeFonts() {
   set(startupLabel_, body_);
   set(ambLabel_, body_);
   set(ambNote_, small_);
+  set(updLabel_, body_);
+  set(updNote_, small_);
   set(desc_, small_);
   set(statusLabel_, body_);
   set(link_, body_);
@@ -350,6 +356,9 @@ void SettingsWindow::Layout() {
   place(startupTitle_, kPad, g + 204, inner, 28);
   place(startupLabel_, kPad, g + 244, inner - 60, 22);
   place(switch_, kW - kPad - 44, g + 243, 44, 24);
+  place(updLabel_, kPad, g + 282, inner - 60, 22);
+  place(updSwitch_, kW - kPad - 44, g + 281, 44, 24);
+  place(updNote_, kPad, g + 308, inner - 50, 20);
   // Voice
   place(title_, kPad, g, inner, 28);
   place(desc_, kPad, g + 34, inner, 56);
@@ -477,6 +486,7 @@ void SettingsWindow::Refresh() {
   InvalidateRect(slider_, nullptr, TRUE);
   InvalidateRect(switch_, nullptr, TRUE);
   InvalidateRect(ambSwitch_, nullptr, TRUE);
+  InvalidateRect(updSwitch_, nullptr, TRUE);
   const bool has = HasDeepgramKey();
   status_ = has ? L"\u25CF  Key saved" : L"No key saved yet";
   statusColor_ = Rgb(has ? theme::Success : theme::TextTertiary);
@@ -613,7 +623,7 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       const HWND c = reinterpret_cast<HWND>(lp);
       COLORREF text = Rgb(theme::TextSecondary);
       if (c == title_ || c == appearance_ || c == startupTitle_ || c == opacityValue_ || c == opacityLabel_ ||
-          c == startupLabel_ || c == ambLabel_ || c == aiTitle_ || c == aiStatus_ || c == codexTitle_)
+          c == startupLabel_ || c == ambLabel_ || c == updLabel_ || c == aiTitle_ || c == aiStatus_ || c == codexTitle_)
         text = Rgb(theme::TextPrimary);
       else if (c == statusLabel_) text = statusColor_;
       else if (c == link_ || c == aiLink_) text = Rgb(theme::Accent);
@@ -635,6 +645,10 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
           DrawTab(d, i);
           return TRUE;
         }
+      if (d->hwndItem == updSwitch_) {
+        DrawSwitch(d, autoUpdate);
+        return TRUE;
+      }
       if (d->hwndItem == ambSwitch_) {
         DrawSwitch(d, ambient);
         return TRUE;
@@ -684,7 +698,8 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       break;
     case WM_SETCURSOR:
       if (reinterpret_cast<HWND>(wp) == switch_ || reinterpret_cast<HWND>(wp) == startupLabel_ ||
-          reinterpret_cast<HWND>(wp) == ambSwitch_ || reinterpret_cast<HWND>(wp) == ambLabel_) {
+          reinterpret_cast<HWND>(wp) == ambSwitch_ || reinterpret_cast<HWND>(wp) == ambLabel_ ||
+          reinterpret_cast<HWND>(wp) == updSwitch_ || reinterpret_cast<HWND>(wp) == updLabel_) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return TRUE;
       }
@@ -708,6 +723,13 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         case kIdAiSignIn: SignIn(); return 0;
         case kIdAiLink:
           if (HIWORD(wp) == STN_CLICKED) ShellExecuteW(hwnd_, L"open", kClaudeSetupUrl, nullptr, nullptr, SW_SHOWNORMAL);
+          return 0;
+        case kIdUpdSwitch:
+        case kIdUpdLabel:
+          if (LOWORD(wp) == kIdUpdLabel && HIWORD(wp) != STN_CLICKED) return 0;
+          autoUpdate = !autoUpdate;
+          InvalidateRect(updSwitch_, nullptr, TRUE);
+          if (onAutoUpdate) onAutoUpdate(autoUpdate);
           return 0;
         case kIdAmbSwitch:
         case kIdAmbLabel:

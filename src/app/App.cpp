@@ -1,5 +1,7 @@
 #include "App.h"
 #include "Startup.h"
+#include "Update.h"
+#include "Version.h"
 
 #include <dwmapi.h>
 #include <imm.h>
@@ -28,9 +30,13 @@ constexpr UINT WM_APP_FOREGROUND = WM_APP + 3;
 constexpr UINT WM_APP_VOICE = WM_APP + 4;
 constexpr UINT WM_APP_AI = WM_APP + 5;
 constexpr UINT WM_APP_ENGINE = WM_APP + 6;  // lp: EngineStatus* (receiver deletes)
+constexpr UINT WM_APP_UPDATE = WM_APP + 7;  // lp: UpdateOutcome* (receiver deletes)
+constexpr UINT kFirstUpdateCheckMs = 60 * 1000, kUpdateEveryMs = 6 * 60 * 60 * 1000;
+constexpr double kRestartAfterIdleMs = 2 * 60 * 1000;  // untouched this long, Pebble restarts into an update
 
 constexpr UINT_PTR kTimerMinute = 1, kTimerFlash = 2, kTimerHover = 3, kTimerVoice = 4, kTimerTranscribe = 5,
-                     kTimerRaise = 6, kTimerFrame = 7, kTimerIdle = 8, kTimerAmbient = 9, kTimerAmbientSoon = 10;
+                     kTimerRaise = 6, kTimerFrame = 7, kTimerIdle = 8, kTimerAmbient = 9, kTimerAmbientSoon = 10,
+                     kTimerUpdate = 11, kTimerUpdateIdle = 12;
 constexpr UINT kAmbientEveryMs = 2500;  // the background is re-read this often while Pebble is shown
 constexpr double kIdleDelayMs = 1500;  // Pebble settles to its idle opacity this long after use
 constexpr int kHotkeyCapture = 1;
@@ -98,6 +104,15 @@ int App::Run(const Options& opt) {
   }
   PumpAi();  // captures left unsorted by the last session
   if (!opt_.selfTest) CheckEngineSoon();
+  if (persistent_ && !opt_.selfTest) {
+    RemoveOldCopy(ThisExe());  // left by the last update
+    const std::wstring updated = db_.GetPref("updated_to");
+    if (!updated.empty()) {
+      db_.SetPref("updated_to", L"");
+      if (updated == PEBBLE_VERSION) ShowFlash(L"Updated to Pebble " + updated, false, false, 4000);
+    }
+    if (autoUpdate_) SetTimer(hwnd_, kTimerUpdate, kFirstUpdateCheckMs, nullptr);
+  }
   if ((opt.preview || opt.fixtureGiven) && opt.fixture == FixtureKind::Edge) {
     UINT dpi = 96;
     const RectI work = WorkArea(&dpi);
@@ -838,10 +853,66 @@ void App::CheckEngineSoon() {
   }).detach();
 }
 
+void App::CheckForUpdate() {
+  if (!autoUpdate_ || updateChecking_ || !updateReady_.empty() || !persistent_ || opt_.selfTest) return;
+  updateChecking_ = true;
+  HWND target = hwnd_;
+  std::thread([target] {
+    auto* o = new UpdateOutcome(CheckAndStage(PEBBLE_VERSION));
+    if (!PostMessageW(target, WM_APP_UPDATE, 0, reinterpret_cast<LPARAM>(o))) delete o;
+  }).detach();
+}
+
+void App::OnUpdateOutcome(const UpdateOutcome& o) {
+  updateChecking_ = false;
+  if (o.result != UpdateResult::Staged || !autoUpdate_) return;  // offline or nothing new: try again later
+  std::wstring error;
+  if (!InstallStaged(o.staged, ThisExe(), &error)) {
+    OutputDebugStringW((L"Pebble: update " + o.version + L" not installed: " + error + L"\n").c_str());
+    return;
+  }
+  updateReady_ = o.version;
+  SetTimer(hwnd_, kTimerUpdateIdle, 30 * 1000, nullptr);
+}
+
+// Only when nothing would be lost or interrupted: resting as the capsule or orb, no capture, voice,
+// sorting, menu or Settings in progress, and not touched for a couple of minutes.
+bool App::IdleForRestart() const {
+  return ui_.mode == Mode::Capsule && ui_.voice == Voice::Off && !aiJob_ && aiQueue_.empty() && !mouseDown_ &&
+         !menuOpen_ && !settings_.hwnd() && ui_.edit.text.empty() && ui_.hoverAct == Act::None &&
+         motion_.Now() - engagedAt_ > kRestartAfterIdleMs;
+}
+
+void App::RestartIntoUpdate() {
+  KillTimer(hwnd_, kTimerUpdateIdle);
+  const std::wstring exe = ThisExe();
+  std::wstring cmd = L"\"" + exe + L"\" --after-update=" + std::to_wstring(GetCurrentProcessId());
+  STARTUPINFOW si{sizeof(si)};
+  PROCESS_INFORMATION pi{};
+  if (persistent_ && db_.IsOpen()) db_.SetPref("updated_to", updateReady_);
+  if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    db_.SetPref("updated_to", L"");
+    return;  // the new version starts next time instead
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  SavePrefs();
+  DestroyWindow(hwnd_);  // the new copy waits for this one to exit before it starts
+}
+
+void App::SetAutoUpdate(bool on) {
+  autoUpdate_ = on;
+  SavePrefs();
+  if (!hwnd_ || opt_.selfTest) return;
+  if (on) SetTimer(hwnd_, kTimerUpdate, kFirstUpdateCheckMs, nullptr);
+  else KillTimer(hwnd_, kTimerUpdate);
+}
+
 void App::LoadPrefs() {
   if (!persistent_ || !db_.IsOpen()) return;
   idleOpacity_ = std::clamp(db_.GetPrefInt("idle_opacity", 85), 40, 100) / 100.f;
   ambientOn_ = db_.GetPrefInt("ambient", 1) != 0;
+  autoUpdate_ = db_.GetPrefInt("auto_update", 1) != 0;
   ui_.tucked = db_.GetPrefInt("tucked", 0) != 0;
   ui_.pinned = db_.GetPrefInt("pinned", 0) != 0;
   ui_.tab = static_cast<Tab>(std::clamp(db_.GetPrefInt("view", 0), 0, 2));
@@ -862,6 +933,7 @@ void App::SavePrefs() {
   if (!persistent_ || !db_.IsOpen()) return;
   db_.SetPrefInt("idle_opacity", static_cast<int>(std::lround(idleOpacity_ * 100)));
   db_.SetPrefInt("ambient", ambientOn_);
+  db_.SetPrefInt("auto_update", autoUpdate_);
   db_.SetPrefInt("tucked", ui_.tucked);
   db_.SetPrefInt("pinned", ui_.pinned);
   db_.SetPrefInt("view", static_cast<int>(ui_.tab));
@@ -994,6 +1066,8 @@ void App::OpenSettings(int page) {
   settings_.onOpacity = [this](int percent, bool done) { SetIdleOpacity(percent, done); };
   settings_.onStartup = [this](bool on) { return SetStartWithWindows(on); };
   settings_.ambient = ambientOn_;
+  settings_.autoUpdate = autoUpdate_;
+  settings_.onAutoUpdate = [this](bool on) { SetAutoUpdate(on); };
   settings_.onAmbient = [this](bool on) { SetAmbientOn(on); };
   settings_.onAiStatus = [this](const EngineStatus& claude) { OnEngineStatus(claude); };
   if (ui_.mode != Mode::Capsule) Collapse(false);  // a draft in the field is kept
@@ -1677,6 +1751,13 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
           KillTimer(hwnd_, kTimerIdle);
           Render();
           break;
+        case kTimerUpdate:
+          SetTimer(hwnd_, kTimerUpdate, kUpdateEveryMs, nullptr);
+          CheckForUpdate();
+          break;
+        case kTimerUpdateIdle:
+          if (!updateReady_.empty() && IdleForRestart()) RestartIntoUpdate();
+          break;
         case kTimerAmbientSoon:
           KillTimer(hwnd_, kTimerAmbientSoon);
           SampleAmbient();
@@ -1720,6 +1801,11 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_AI:
       OnAiMessage(wp, lp);
       return 0;
+    case WM_APP_UPDATE: {
+      std::unique_ptr<UpdateOutcome> o(reinterpret_cast<UpdateOutcome*>(lp));
+      OnUpdateOutcome(*o);
+      return 0;
+    }
     case WM_APP_ENGINE: {
       std::unique_ptr<EngineStatus> st(reinterpret_cast<EngineStatus*>(lp));
       OnEngineStatus(*st);

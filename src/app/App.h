@@ -17,6 +17,7 @@
 #include "../ai/Claude.h"
 #include "../voice/Deepgram.h"
 #include "Settings.h"
+#include "Update.h"
 #include "../voice/Recorder.h"
 
 namespace pebble {
@@ -91,6 +92,13 @@ class App {
   // AI sorting page's checks. Pebble sorts with Claude Code only, so it resolves to Claude or Pebble.
   void SetIdentity(int identity);
   void CheckEngineSoon();
+  // Self-update (Update.h): checks GitHub a minute after start and every 6 hours, stages a verified
+  // newer exe in place, then restarts into it once Pebble has been left alone for a while.
+  void CheckForUpdate();
+  void OnUpdateOutcome(const UpdateOutcome& o);
+  bool IdleForRestart() const;
+  void RestartIntoUpdate();
+  void SetAutoUpdate(bool on);
   void OnEngineStatus(const EngineStatus& claude);
   void OnVoiceMessage(WPARAM wp, LPARAM lp);
   void DiscardAudio();
@@ -162,6 +170,9 @@ class App {
   int aiId_ = 0;
   bool aiSignInNoted_ = false;
   bool engineChecked_ = false;
+  bool autoUpdate_ = true;
+  bool updateChecking_ = false;
+  std::wstring updateReady_;  // the version now in place, waiting for a restart
   bool aiSetupFlash_ = false;  // the message on show is a setup problem: clicking it opens AI settings
   int64_t undoCapture_ = 0;              // last capture that added tasks (tray menu and the flash's Undo)
 

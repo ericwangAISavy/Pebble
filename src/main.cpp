@@ -4,6 +4,8 @@
 #include <string>
 
 #include "app/App.h"
+#include "app/Update.h"
+#include "app/Version.h"
 #include "voice/Audio.h"
 #include "voice/Json.h"
 
@@ -116,6 +118,17 @@ int RunCheckAi(const std::wstring& outDir) {
   return 0;
 }
 
+// --check-update: what the updater sees on GitHub right now, written to update-check.txt. Downloads
+// only if a newer release exists (and then only stages it; nothing is installed).
+int RunCheckUpdate(const std::wstring& outDir) {
+  const UpdateOutcome o = CheckAndStage(PEBBLE_VERSION);
+  const wchar_t* names[] = {L"up-to-date", L"staged", L"offline", L"bad-release", L"bad-download", L"cant-write"};
+  WriteReport((outDir.empty() ? std::wstring(L".") : outDir) + L"\\update-check.txt",
+              std::wstring(L"current=") + PEBBLE_VERSION + L"\nresult=" + names[static_cast<int>(o.result)] +
+                  L"\nversion=" + o.version + L"\nstaged=" + o.staged + L"\n");
+  return 0;
+}
+
 int RunParse(const std::wstring& note, const std::wstring& claudeExe, const std::wstring& outDir) {
   const SystemClock clock;
   const LocalTime now = clock.Now();
@@ -152,7 +165,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
   Options opt;
-  bool voiceCheck = false, checkAi = false;
+  bool voiceCheck = false, checkAi = false, checkUpdate = false;
+  DWORD afterUpdate = 0;  // the copy that just installed an update: wait for it to exit first
   std::wstring transcribe, parse;
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -170,19 +184,28 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     else if (!Value(a, L"--db=").empty()) opt.dbPath = Value(a, L"--db=");
     else if (a == L"--voice-check") voiceCheck = true;
     else if (a == L"--check-ai") checkAi = true;
+    else if (a == L"--check-update") checkUpdate = true;
     else if (!Value(a, L"--transcribe=").empty()) transcribe = Value(a, L"--transcribe=");
     else if (!Value(a, L"--parse=").empty()) parse = Value(a, L"--parse=");
     else if (!Value(a, L"--claude=").empty()) opt.claudeExe = Value(a, L"--claude=");
+    else if (!Value(a, L"--after-update=").empty()) afterUpdate = static_cast<DWORD>(_wtoi(Value(a, L"--after-update=").c_str()));
   }
   LocalFree(argv);
   if (voiceCheck) return RunVoiceCheck(opt.outDir);
   if (!transcribe.empty()) return RunTranscribe(transcribe, opt.outDir);
   if (!parse.empty()) return RunParse(parse, opt.claudeExe, opt.outDir);
   if (checkAi) return RunCheckAi(opt.outDir);
+  if (checkUpdate) return RunCheckUpdate(opt.outDir);
   if (opt.selfTest && opt.outDir.empty()) opt.outDir = L"selftest";
 
   // One resting Pebble per session (the self-test may run beside a normal instance).
   HANDLE single = nullptr;
+  if (afterUpdate) {
+    if (HANDLE old = OpenProcess(SYNCHRONIZE, FALSE, afterUpdate)) {
+      WaitForSingleObject(old, 15000);
+      CloseHandle(old);
+    }
+  }
   if (!opt.selfTest) {
     single = CreateMutexW(nullptr, TRUE, L"Local\\Pebble.Prototype");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
