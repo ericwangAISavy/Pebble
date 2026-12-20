@@ -1,6 +1,7 @@
 #include "Gfx.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace pebble {
 
@@ -73,6 +74,77 @@ void Gfx::Begin(ID2D1RenderTarget* rt) {
   }
   rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
   rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+}
+
+IWICBitmapSource* Gfx::Source(int resource) {
+  auto it = sources_.find(resource);
+  if (it != sources_.end()) return it->second.Get();
+  ComPtr<IWICBitmapSource>& out = sources_[resource];  // a failure is remembered too
+  if (!wic_ && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic_))))
+    return nullptr;
+  HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(resource), MAKEINTRESOURCEW(10) /*RT_RCDATA*/);
+  HGLOBAL mem = res ? LoadResource(nullptr, res) : nullptr;
+  const void* bytes = mem ? LockResource(mem) : nullptr;
+  if (!bytes) return nullptr;
+  ComPtr<IWICStream> stream;
+  ComPtr<IWICBitmapDecoder> dec;
+  ComPtr<IWICBitmapFrameDecode> frame;
+  ComPtr<IWICFormatConverter> conv;
+  ComPtr<IWICBitmap> bmp;
+  if (FAILED(wic_->CreateStream(&stream)) ||
+      FAILED(stream->InitializeFromMemory(static_cast<BYTE*>(const_cast<void*>(bytes)), SizeofResource(nullptr, res))) ||
+      FAILED(wic_->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &dec)) ||
+      FAILED(dec->GetFrame(0, &frame)) || FAILED(wic_->CreateFormatConverter(&conv)) ||
+      FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                              WICBitmapPaletteTypeCustom)) ||
+      FAILED(wic_->CreateBitmapFromSource(conv.Get(), WICBitmapCacheOnLoad, &bmp)))  // decoded once, kept
+    return nullptr;
+  out = bmp;
+  return out.Get();
+}
+
+float Gfx::ImageAspect(int resource) {
+  IWICBitmapSource* src = Source(resource);
+  UINT w = 0, h = 0;
+  if (!src || FAILED(src->GetSize(&w, &h)) || !h) return 0.f;
+  return float(w) / float(h);
+}
+
+bool Gfx::Image(int resource, const D2D1_RECT_F& r, float a) {
+  IWICBitmapSource* src = Source(resource);
+  if (!src) return false;
+  if (a <= 0.f) return true;
+  if (bitmapOwner_ != rt_ || bitmaps_.size() > 24) {  // a new target, or display changes left old sizes
+    bitmaps_.clear();
+    bitmapOwner_ = rt_;
+  }
+  const float aspect = ImageAspect(resource);
+  float w = r.right - r.left, h = r.bottom - r.top;
+  if (w / h > aspect) w = h * aspect;
+  else h = w / aspect;
+  const float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+  // Into device pixels (Pebble draws with a scale and offset; never a rotation here).
+  D2D1_MATRIX_3X2_F m;
+  rt_->GetTransform(&m);
+  float dpiX = 96, dpiY = 96;
+  rt_->GetDpi(&dpiX, &dpiY);
+  const float f = dpiX / 96.f;
+  const int pw = std::max(1, static_cast<int>(std::lround(w * m._11 * f)));
+  const int ph = std::max(1, static_cast<int>(std::lround(h * m._22 * f)));
+  const float px = std::round((cx * m._11 + m._31) * f - pw / 2.f), py = std::round((cy * m._22 + m._32) * f - ph / 2.f);
+  ComPtr<ID2D1Bitmap>& bmp = bitmaps_[{resource, pw, ph}];
+  if (!bmp) {
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(wic_->CreateBitmapScaler(&scaler)) ||
+        FAILED(scaler->Initialize(src, pw, ph, WICBitmapInterpolationModeHighQualityCubic)) ||
+        FAILED(rt_->CreateBitmapFromWicBitmap(scaler.Get(), &bmp)))
+      return false;
+  }
+  rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+  rt_->DrawBitmap(bmp.Get(), D2D1::RectF(px / f, py / f, (px + pw) / f, (py + ph) / f), a,
+                  D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);  // one image pixel per screen pixel
+  rt_->SetTransform(m);
+  return true;
 }
 
 ID2D1SolidColorBrush* Gfx::Brush(uint32_t rgb, float a) {

@@ -1,9 +1,12 @@
 #pragma once
 #include <d2d1_1.h>
 #include <dwrite.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
+#include <map>
 #include <string>
+#include <tuple>
 
 namespace pebble {
 
@@ -60,6 +63,12 @@ class Gfx {
 
   IDWriteTextFormat* Format(Font f) const { return fmt_[static_cast<int>(f)].Get(); }
 
+  // Draws a bundled image (an RCDATA resource id) into r, keeping its aspect ratio and centring it.
+  // The image is resampled once per device-pixel size with a high-quality filter and placed on whole
+  // pixels, so it stays sharp at every display scale. Returns false if the image couldn't be loaded.
+  bool Image(int resource, const D2D1_RECT_F& r, float a = 1.f);
+  float ImageAspect(int resource);  // width / height, or 0 when it couldn't be loaded
+
  private:
   ComPtr<ID2D1Factory1> factory_;
   ComPtr<IDWriteFactory> dwrite_;
@@ -68,6 +77,11 @@ class Gfx {
   ID2D1RenderTarget* rt_ = nullptr;
   ComPtr<ID2D1SolidColorBrush> brush_;
   ID2D1RenderTarget* brushOwner_ = nullptr;
+  IWICBitmapSource* Source(int resource);
+  ComPtr<IWICImagingFactory> wic_;
+  std::map<int, ComPtr<IWICBitmapSource>> sources_;
+  std::map<std::tuple<int, int, int>, ComPtr<ID2D1Bitmap>> bitmaps_;  // (resource, w, h) in device px
+  ID2D1RenderTarget* bitmapOwner_ = nullptr;
 };
 
 }  // namespace pebble

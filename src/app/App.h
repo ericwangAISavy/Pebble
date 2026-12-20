@@ -86,6 +86,12 @@ class App {
   void SendAudio();
   void VoiceFail(const std::wstring& label, bool canRetry, bool needsKey = false);
   void OpenSettings(int page = -1);
+  // The orb's identity follows the engine Pebble will actually use next. Sources, all event-driven:
+  // the last known value at start, one status check after start, each sort's outcome, and the
+  // AI sorting page's checks. Pebble sorts with Claude Code only, so it resolves to Claude or Pebble.
+  void SetIdentity(int identity);
+  void CheckEngineSoon();
+  void OnEngineStatus(const EngineStatus& claude);
   void OnVoiceMessage(WPARAM wp, LPARAM lp);
   void DiscardAudio();
   void TakeFocus();
@@ -155,6 +161,7 @@ class App {
   std::shared_ptr<ParseJob> aiJob_;
   int aiId_ = 0;
   bool aiSignInNoted_ = false;
+  bool engineChecked_ = false;
   bool aiSetupFlash_ = false;  // the message on show is a setup problem: clicking it opens AI settings
   int64_t undoCapture_ = 0;              // last capture that added tasks (tray menu and the flash's Undo)
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "Assets.h"
 #include "Theme.h"
 
 namespace pebble {
@@ -311,6 +312,33 @@ void Spinner(Gfx& g, float cx, float cy, float r, float phase, uint32_t rgb, flo
       .Arc(cx + r * std::cos(start + sweep), cy + r * std::sin(start + sweep), r, true, false)
       .End();
   p.Stroke(rgb, a, w);
+}
+
+// Optical sizes, as fractions of the shared box (tuned by eye at real size, side by side): the
+// starburst's thin rays carry little weight, so it is the largest; the cloud is dense and bright, so
+// it sits smaller; the pebble is wide and low, so it gets the widest box but a shorter one, and
+// rises a touch because its shading weighs on its lower edge; its thin right tip pulls the eye, so
+// it also sits a little left.
+struct IdentityArt {
+  int resource;
+  float w, h, dx, dy;
+};
+static IdentityArt ArtFor(Identity id) {
+  switch (id) {
+    case Identity::Claude: return {IDR_ENGINE_CLAUDE, 0.92f, 0.92f, 0.f, 0.f};
+    case Identity::Codex: return {IDR_ENGINE_CODEX, 0.83f, 0.83f, 0.f, 0.f};
+    default: return {IDR_ENGINE_PEBBLE, 0.98f, 0.76f, -0.035f, -0.02f};
+  }
+}
+
+void DrawIdentity(Gfx& g, Identity id, float cx, float cy, float box, float a) {
+  if (a <= 0.005f) return;
+  const IdentityArt art = ArtFor(id);
+  const float w = box * art.w, h = box * art.h, x = cx + box * art.dx, y = cy + box * art.dy;
+  if (g.Image(art.resource, R(x - w / 2, y - h / 2, x + w / 2, y + h / 2), a)) return;
+  if (a < 0.999f) g.PushLayer(R(cx - box, cy - box, cx + box, cy + box), a);
+  DrawMark(g, cx, cy, box * 0.9f);
+  if (a < 0.999f) g.PopLayer();
 }
 
 }  // namespace pebble

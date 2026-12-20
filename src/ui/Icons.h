@@ -8,6 +8,14 @@ namespace pebble {
 // Pebble's orbital mark: a periwinkle pebble with a check, circled by a thin orbit.
 void DrawMark(Gfx& g, float cx, float cy, float size);
 
+// What the edge orb shows: the engine Pebble will use for its next sort, or Pebble itself when none
+// is set up. The one place that maps an engine to its artwork and optical size.
+enum class Identity { Pebble = 0, Claude = 1, Codex = 2 };
+// Draws the identity centred on (cx, cy) inside a box of `box` DIPs (each logo has its own optical
+// size within it, so all three carry the same visual weight). Falls back to DrawMark if the
+// artwork can't be loaded.
+void DrawIdentity(Gfx& g, Identity id, float cx, float cy, float box, float a = 1.f);
+
 void IconMic(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a = 1.f, float w = 1.6f);
 void IconClock(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a = 1.f, float w = 1.5f);
 void IconPin(Gfx& g, float cx, float cy, float s, uint32_t rgb, bool filled, float w = 1.5f);

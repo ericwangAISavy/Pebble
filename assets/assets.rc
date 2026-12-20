@@ -1,0 +1,5 @@
+// Engine logos for the edge orb, cut out of the design reference by tools\make-assets.ps1.
+#include "../src/ui/Assets.h"
+IDR_ENGINE_CLAUDE RCDATA "engine-claude.png"
+IDR_ENGINE_CODEX RCDATA "engine-codex.png"
+IDR_ENGINE_PEBBLE RCDATA "engine-pebble.png"

@@ -32,6 +32,7 @@ class SettingsWindow {
   std::function<void(int percent, bool done)> onOpacity;  // live while dragging; done on release
   std::function<bool(bool on)> onStartup;                // returns the state that took effect
   std::function<void(bool on)> onAmbient;
+  std::function<void(const EngineStatus& claude)> onAiStatus;  // each finished AI check
 
   // For the self-test.
   HWND edit() const { return edit_; }

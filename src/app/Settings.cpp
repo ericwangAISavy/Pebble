@@ -732,6 +732,7 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         aiChecked_ = true;
         aiChecking_ = false;
         ShowAi();
+        if (onAiStatus) onAiStatus(claude_);
         InvalidateRect(hwnd_, nullptr, TRUE);
       }
       delete[] r;

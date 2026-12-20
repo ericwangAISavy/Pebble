@@ -23,6 +23,7 @@ constexpr float kMinListH = 96;   // room for the view menu and the empty state
 constexpr float kTextIn = 84;     // capsule text starts this far from the free end (past the ring)
 constexpr float kButtonsIn = 94;  // ...and ends this far from the docked edge (+ and mic)
 constexpr float kPillFree = 20, kOrbPillFree = 4;
+constexpr float kIdentityBox = 30;  // the orb logo's shared optical box (DIP)
 constexpr float kBleed = 48;      // bodies run past the docked edge, where the window clips them
 
 void AddHit(ViewCtx& c, D2D1_RECT_F r, Act act, int arg, bool focusable, std::wstring label = {}) {
@@ -508,7 +509,9 @@ void DrawRing(ViewCtx& c, const Geo& geo, float k, bool hit) {
   const bool allDone = p.total > 0 && p.done == p.total;
   const float frac = c.m.Spring(MKey("ring.f"), p.total ? float(p.done) / p.total : 0.f, motion::Layout * 1.6f);
   const float full = c.m.Fade(MKey("ring.full"), allDone, motion::Fade * 2.5f);
-  ProgressRing(g, cx, cy, Lerp(RingR - 8.f, 21.f, k), Lerp(4.6f, 3.4f, k), frac, p.total, 1.f, lift, full * disc);
+  // Tucked, the orb is just the logo: the progress ring belongs to the capsule and fades as it tucks.
+  if (disc > 0.01f)
+    ProgressRing(g, cx, cy, Lerp(RingR - 8.f, 21.f, k), Lerp(4.6f, 3.4f, k), frac, p.total, disc, lift, full * disc);
 
   // Centre: what is done, large; how many in all, small beneath. All done shows a check instead.
   const float none = c.m.Fade(MKey("ring.none"), p.total == 0);
@@ -552,11 +555,21 @@ void DrawRing(ViewCtx& c, const Geo& geo, float k, bool hit) {
     g.FillCircle(cx, cy, rr - 3.4f, col, dueA * (0.05f + 0.07f * breath));
     g.StrokeCircle(cx, cy, rr, col, dueA * (0.35f + 0.45f * breath), 1.4f);
   }
-  const float markA = std::max(k, none);
+  // The capsule with nothing for today shows Pebble's mark; the orb shows the engine's identity, which
+  // crossfades in 180 ms when the engine changes (the orb itself stays still).
+  const float markA = none * (1 - k);
   if (markA > 0.01f) {
     if (markA < 0.999f) g.PushLayer(R(cx - RingR, cy - RingR, cx + RingR, cy + RingR), markA);
-    DrawMark(g, cx, cy, Lerp(28.f, 25.f, k));
+    DrawMark(g, cx, cy, 28.f);
     if (markA < 0.999f) g.PopLayer();
+  }
+  if (k > 0.01f) {
+    const auto id = c.m.Swap(MKey("orb.identity"), c.ui.identity, 180.f);
+    const float press = c.m.Fade(MKey("orb.press"), c.ui.orbShown && c.ui.pressAct == Act::Surface, 90.f);
+    const float box = kIdentityBox * (1 - 0.05f * press);  // pressed, it gives a little
+    const float a = k * (1 - 0.12f * press);
+    if (id.prev) DrawIdentity(g, static_cast<Identity>(*id.prev), cx, cy, box, a * id.out());
+    DrawIdentity(g, static_cast<Identity>(c.ui.identity), cx, cy, box, a * id.in());
   }
   c.ui.progressShown = p.total > 0;
   if (hit) {

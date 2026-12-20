@@ -11,6 +11,8 @@
 
 #include "../ui/Theme.h"
 #include "App.h"
+#include "../ui/Assets.h"
+#include "../ui/Icons.h"
 #include "Startup.h"
 
 namespace pebble {
@@ -327,6 +329,105 @@ int SelfTest::Run() {
         "the ring tucks Pebble into the edge", std::to_wstring(a_.visual_.W()) + L" px wide");
   Check(DummyForeground(), "tucking does not take focus");
   Capture(L"05b-orb");
+
+  // The orb shows the engine Pebble will use next. Each logo is bundled, loads, and crossfades in
+  // about 180 ms while the orb stays put; status answers move it, and an unclear answer doesn't.
+  {
+    Check(a_.gfx_.ImageAspect(IDR_ENGINE_CLAUDE) > 0 && a_.gfx_.ImageAspect(IDR_ENGINE_CODEX) > 0 &&
+              a_.gfx_.ImageAspect(IDR_ENGINE_PEBBLE) > 0,
+          "identity: all three logos load from the exe");
+    const RectI orbAt = a_.visual_;
+    RECT wr{};
+    GetWindowRect(a_.hwnd_, &wr);
+    const int s = static_cast<int>(std::lround(10 * a_.scale_));
+    RECT area{wr.left - s, wr.top - s, wr.right + s, wr.bottom + s};
+    const int was = a_.ui_.identity;
+    const wchar_t* names[] = {L"05c-orb-pebble", L"05d-orb-claude", L"05e-orb-codex"};
+    for (int id : {0, 1, 2}) {
+      a_.SetIdentity(id);
+      Pump(400);
+      Capture(names[id], &area);
+    }
+    const bool motionWas = a_.motionInSelfTest_;
+    a_.motionInSelfTest_ = false;
+    a_.SetIdentity(0);
+    Check(!a_.motion_.Animating(), "identity: with animations off, the logo changes at once");
+    a_.motionInSelfTest_ = true;
+    a_.SetIdentity(1);
+    Pump(90);
+    Check(a_.motion_.Animating() && a_.visual_ == orbAt, "identity: switching crossfades while the orb stays put");
+    Pump(300);
+    a_.motionInSelfTest_ = motionWas;
+    Check(a_.visual_ == orbAt && a_.ui_.identity == 1, "identity: the switch settles");
+    EngineStatus st;
+    st.installed = true;
+    st.signInKnown = false;
+    a_.OnEngineStatus(st);
+    Check(a_.ui_.identity == 1, "identity: an unclear status keeps the last known engine");
+    st.signInKnown = true;
+    st.signedIn = false;
+    a_.OnEngineStatus(st);
+    Check(a_.ui_.identity == 0, "identity: signed out shows Pebble");
+    st.signedIn = true;
+    a_.OnEngineStatus(st);
+    Check(a_.ui_.identity == 1, "identity: signed in shows Claude Code");
+    st.installed = false;
+    a_.OnEngineStatus(st);
+    Check(a_.ui_.identity == 0, "identity: not installed shows Pebble");
+    a_.SetIdentity(was);
+    Pump(300);
+
+    // Each logo at 100, 125, 150, 175 and 200% display scaling, on the orb's colour, drawn the way the
+    // orb draws it: one row per logo, one column per scale. Rendered offscreen, so it doesn't need
+    // the display's own scale to change.
+    const float scales[] = {1.f, 1.25f, 1.5f, 1.75f, 2.f};
+    const UINT cell = 128, W = cell * 5, H = cell * 3;
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IWICBitmap> bmp;
+    ComPtr<ID2D1RenderTarget> rt;
+    bool drawn = false;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
+        SUCCEEDED(wic->CreateBitmap(W, H, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bmp)) &&
+        SUCCEEDED(a_.gfx_.Factory()->CreateWicBitmapRenderTarget(
+            bmp.Get(),
+            D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                                         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)),
+            &rt))) {
+      a_.gfx_.Begin(rt.Get());
+      rt->BeginDraw();
+      rt->Clear(D2D1::ColorF(0x15161C));
+      for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 5; ++col) {
+          const float sc = scales[col];
+          rt->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) *
+                           D2D1::Matrix3x2F::Translation(col * cell + cell / 2.f - 29 * sc, row * cell + cell / 2.f - 29 * sc));
+          a_.gfx_.FillCircle(29, 29, 27, theme::base::Surface);  // the orb's end
+          DrawIdentity(a_.gfx_, static_cast<Identity>(row), 29, 29, 30.f);  // the orb's box
+        }
+      drawn = SUCCEEDED(rt->EndDraw());
+      a_.gfx_.Begin(a_.rt_.Get());
+    }
+    Check(drawn, "identity: draws offscreen at 100-200% scaling");
+    if (drawn) {
+      std::vector<BYTE> px(W * H * 4);
+      bmp->CopyPixels(nullptr, W * 4, static_cast<UINT>(px.size()), px.data());
+      const std::wstring path = a_.opt_.outDir + L"\\05f-orb-scales.png";
+      ComPtr<IWICStream> stream;
+      ComPtr<IWICBitmapEncoder> enc;
+      ComPtr<IWICBitmapFrameEncode> frame;
+      if (SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+          SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+          SUCCEEDED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+          SUCCEEDED(enc->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr))) {
+        frame->SetSize(W, H);
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppPBGRA;
+        frame->SetPixelFormat(&fmt);
+        frame->WritePixels(H, W * 4, static_cast<UINT>(px.size()), px.data());
+        frame->Commit();
+        enc->Commit();
+      }
+    }
+  }
   Click(Find(Act::Surface));
   Check(!a_.ui_.tucked && !a_.ui_.orbShown && a_.visual_ == cap, "clicking the orb brings the capsule back");
 

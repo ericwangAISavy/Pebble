@@ -19,7 +19,8 @@ $libs = 'user32.lib gdi32.lib shell32.lib ole32.lib d2d1.lib dwrite.lib windowsc
 if ($Tests) {
   $cmd = "cl $common $opt /Fo`"$out\\`" /Fe`"$out\pebble_tests.exe`" tests\tests.cpp $core /link $lopt /SUBSYSTEM:CONSOLE user32.lib shell32.lib ole32.lib winsqlite3.lib winhttp.lib advapi32.lib"
 } else {
-  $cmd = "cl $common $opt /Fo`"$out\\`" /Fe`"$out\$Name.exe`" $core $ui /link $lopt /SUBSYSTEM:WINDOWS /MANIFEST:EMBED $libs"
+  # The bundled images go in as resources.
+  $cmd = "rc /nologo /i assets /fo `"$out\assets.res`" assets\assets.rc && cl $common $opt /Fo`"$out\\`" /Fe`"$out\$Name.exe`" $core $ui /link $lopt /SUBSYSTEM:WINDOWS /MANIFEST:EMBED $libs `"$out\assets.res`""
 }
 $env:PATH = "$(Split-Path $vswhere);$env:PATH"
 Push-Location $root

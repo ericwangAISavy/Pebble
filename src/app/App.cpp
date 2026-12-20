@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
+#include <thread>
 
 #include "../model/Format.h"
 #include "../ui/Icons.h"
@@ -25,6 +27,7 @@ constexpr UINT WM_APP_TRAY = WM_APP + 2;
 constexpr UINT WM_APP_FOREGROUND = WM_APP + 3;
 constexpr UINT WM_APP_VOICE = WM_APP + 4;
 constexpr UINT WM_APP_AI = WM_APP + 5;
+constexpr UINT WM_APP_ENGINE = WM_APP + 6;  // lp: EngineStatus* (receiver deletes)
 
 constexpr UINT_PTR kTimerMinute = 1, kTimerFlash = 2, kTimerHover = 3, kTimerVoice = 4, kTimerTranscribe = 5,
                      kTimerRaise = 6, kTimerFrame = 7, kTimerIdle = 8, kTimerAmbient = 9, kTimerAmbientSoon = 10;
@@ -94,6 +97,7 @@ int App::Run(const Options& opt) {
     SoonSampleAmbient();
   }
   PumpAi();  // captures left unsorted by the last session
+  if (!opt_.selfTest) CheckEngineSoon();
   if ((opt.preview || opt.fixtureGiven) && opt.fixture == FixtureKind::Edge) {
     UINT dpi = 96;
     const RectI work = WorkArea(&dpi);
@@ -708,6 +712,8 @@ void App::OnAiMessage(WPARAM wp, LPARAM lp) {
     }
   }
   const bool setup = fallback && (r->error == AiError::NotInstalled || r->error == AiError::SignedOut);
+  if (!fallback) SetIdentity(static_cast<int>(Identity::Claude));  // it just sorted with Claude Code
+  else if (setup) SetIdentity(static_cast<int>(Identity::Pebble));  // it can't until set up again
   ApplyNow(cap.id, items, label, fallback);
   aiSetupFlash_ = setup;  // after ApplyNow shows the message
   PumpAi();
@@ -804,6 +810,31 @@ void App::VoiceFail(const std::wstring& label, bool canRetry, bool needsKey) {
   ui_.voiceNeedsKey = needsKey;
 }
 
+void App::SetIdentity(int identity) {
+  identity = std::clamp(identity, 0, 2);
+  engineChecked_ = true;
+  if (ui_.identity == identity) return;
+  ui_.identity = identity;
+  SavePrefs();
+  Render();
+}
+
+void App::OnEngineStatus(const EngineStatus& claude) {
+  // Only a definite answer moves it: a CLI that didn't answer leaves the last known engine.
+  if (!claude.installed) SetIdentity(static_cast<int>(Identity::Pebble));
+  else if (claude.signInKnown) SetIdentity(static_cast<int>(claude.signedIn ? Identity::Claude : Identity::Pebble));
+}
+
+// Once, shortly after start: asks Claude Code's own status commands (nothing is sent to Claude).
+void App::CheckEngineSoon() {
+  if (!persistent_ || engineChecked_) return;
+  HWND target = hwnd_;
+  std::thread([target] {
+    auto* st = new EngineStatus(CheckEngine(Engine::Claude));
+    if (!PostMessageW(target, WM_APP_ENGINE, 0, reinterpret_cast<LPARAM>(st))) delete st;
+  }).detach();
+}
+
 void App::LoadPrefs() {
   if (!persistent_ || !db_.IsOpen()) return;
   idleOpacity_ = std::clamp(db_.GetPrefInt("idle_opacity", 85), 40, 100) / 100.f;
@@ -811,6 +842,7 @@ void App::LoadPrefs() {
   ui_.tucked = db_.GetPrefInt("tucked", 0) != 0;
   ui_.pinned = db_.GetPrefInt("pinned", 0) != 0;
   ui_.tab = static_cast<Tab>(std::clamp(db_.GetPrefInt("view", 0), 0, 2));
+  ui_.identity = std::clamp(db_.GetPrefInt("engine", 0), 0, 2);  // last known: no wrong logo while checking
   // "R,T,x,y": docked side, which way the list opens, and the anchor point on screen.
   const std::wstring d = db_.GetPref("dock");
   wchar_t side = 0, open = 0;
@@ -830,6 +862,7 @@ void App::SavePrefs() {
   db_.SetPrefInt("tucked", ui_.tucked);
   db_.SetPrefInt("pinned", ui_.pinned);
   db_.SetPrefInt("view", static_cast<int>(ui_.tab));
+  db_.SetPrefInt("engine", ui_.identity);
   if (anchorSet_) {
     wchar_t d[64];
     swprintf_s(d, L"%c,%c,%d,%d", anchor_.h == HAlign::Right ? L'R' : L'L', anchor_.v == VAlign::Top ? L'T' : L'B',
@@ -959,6 +992,7 @@ void App::OpenSettings(int page) {
   settings_.onStartup = [this](bool on) { return SetStartWithWindows(on); };
   settings_.ambient = ambientOn_;
   settings_.onAmbient = [this](bool on) { SetAmbientOn(on); };
+  settings_.onAiStatus = [this](const EngineStatus& claude) { OnEngineStatus(claude); };
   if (ui_.mode != Mode::Capsule) Collapse(false);  // a draft in the field is kept
   settings_.Show(hwnd_, icon_, page);
 }
@@ -1260,6 +1294,7 @@ void App::OnButtonDown(int x, int y) {
   const Hit* h = HitAt(p.x, p.y);
   downAct_ = h ? h->act : Act::None;
   downArg_ = h ? h->arg : 0;
+  ui_.pressAct = downAct_;
   if (downAct_ == Act::Field) {
     ui_.fieldFocused = true;
     ui_.focusVisible = false;
@@ -1584,9 +1619,17 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_LBUTTONUP:
       OnButtonUp(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+      if (ui_.pressAct != Act::None) {
+        ui_.pressAct = Act::None;
+        Render();
+      }
       return 0;
     case WM_CAPTURECHANGED:
       mouseDown_ = dragging_ = false;
+      if (ui_.pressAct != Act::None) {
+        ui_.pressAct = Act::None;
+        Render();
+      }
       return 0;
     case WM_RBUTTONUP: {
       POINT pt;
@@ -1674,6 +1717,11 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_AI:
       OnAiMessage(wp, lp);
       return 0;
+    case WM_APP_ENGINE: {
+      std::unique_ptr<EngineStatus> st(reinterpret_cast<EngineStatus*>(lp));
+      OnEngineStatus(*st);
+      return 0;
+    }
     case WM_APP_OUTSIDE:
       if (ui_.mode == Mode::Capsule || (ui_.mode == Mode::Panel && ui_.pinned)) return 0;
       Collapse(false);
