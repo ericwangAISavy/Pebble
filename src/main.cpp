@@ -102,6 +102,20 @@ int RunTranscribe(const std::wstring& wavPath, const std::wstring& outDir) {
 }
 
 // --parse=<text>: sorts one note through Claude Code exactly as the app would, without saving anything.
+// --check-ai: what Settings shows for sorting, written to ai-check.txt (no prompt is sent).
+int RunCheckAi(const std::wstring& outDir) {
+  std::wstring report;
+  for (Engine e : {Engine::Claude, Engine::Codex}) {
+    const EngineStatus st = CheckEngine(e);
+    report += std::wstring(e == Engine::Claude ? L"[claude]" : L"[codex]") + L"\ninstalled=" +
+              (st.installed ? L"yes" : L"no") + L"\nexe=" + st.exe + L"\nversion=" + st.version +
+              L"\nsignInKnown=" + (st.signInKnown ? L"yes" : L"no") + L"\nsignedIn=" + (st.signedIn ? L"yes" : L"no") +
+              L"\nplan=" + st.plan + L"\ndaysLeft=" + std::to_wstring(st.daysLeft) + L"\nproblem=" + st.problem + L"\n";
+  }
+  WriteReport((outDir.empty() ? std::wstring(L".") : outDir) + L"\\ai-check.txt", report);
+  return 0;
+}
+
 int RunParse(const std::wstring& note, const std::wstring& claudeExe, const std::wstring& outDir) {
   const SystemClock clock;
   const LocalTime now = clock.Now();
@@ -138,7 +152,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
   Options opt;
-  bool voiceCheck = false;
+  bool voiceCheck = false, checkAi = false;
   std::wstring transcribe, parse;
   int argc = 0;
   LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -155,6 +169,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     else if (!Value(a, L"--out=").empty()) opt.outDir = Value(a, L"--out=");
     else if (!Value(a, L"--db=").empty()) opt.dbPath = Value(a, L"--db=");
     else if (a == L"--voice-check") voiceCheck = true;
+    else if (a == L"--check-ai") checkAi = true;
     else if (!Value(a, L"--transcribe=").empty()) transcribe = Value(a, L"--transcribe=");
     else if (!Value(a, L"--parse=").empty()) parse = Value(a, L"--parse=");
     else if (!Value(a, L"--claude=").empty()) opt.claudeExe = Value(a, L"--claude=");
@@ -163,6 +178,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   if (voiceCheck) return RunVoiceCheck(opt.outDir);
   if (!transcribe.empty()) return RunTranscribe(transcribe, opt.outDir);
   if (!parse.empty()) return RunParse(parse, opt.claudeExe, opt.outDir);
+  if (checkAi) return RunCheckAi(opt.outDir);
   if (opt.selfTest && opt.outDir.empty()) opt.outDir = L"selftest";
 
   // One resting Pebble per session (the self-test may run beside a normal instance).

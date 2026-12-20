@@ -60,6 +60,31 @@ std::wstring QuoteArg(const std::wstring& a);
 // Path of claude.exe (PATH, then %USERPROFILE%\.local\bin), or empty.
 std::wstring FindClaude();
 
+// True when every item plainly comes from the note: each title shares a word (or, for scripts written
+// without spaces, a character) with it. A result that doesn't is treated as invented and rejected, so
+// the capture stays in Inbox as written.
+bool Grounded(const std::vector<AiItem>& items, const std::wstring& note);
+
+// ---- Setup status (for Settings). Runs only the CLIs' own status commands: no prompt is sent, nothing
+// is spent, and Pebble never reads their credentials.
+enum class Engine { Claude, Codex };
+struct EngineStatus {
+  Engine engine = Engine::Claude;
+  bool installed = false;
+  std::wstring exe, version;
+  bool signInKnown = false, signedIn = false;
+  std::wstring plan;     // e.g. "Pro", when the CLI reports it
+  int daysLeft = -1;     // until the sign-in needs renewing, when reported
+  std::wstring problem;  // why it can't be used, in plain words (empty when ready)
+};
+EngineStatus CheckEngine(Engine e);
+std::wstring FindCodex();  // codex.exe on PATH or in npm's global install, or empty
+// Opens a console window running the CLI's own sign-in, so you sign in there yourself. Returns the
+// process handle (caller closes it) or null.
+HANDLE StartSignIn(Engine e);
+// Reads an ISO-8601 UTC time ("2027-01-16T02:53:17.167Z") as days from now (negative when past).
+int DaysUntilIso(const std::wstring& iso, int64_t nowUnixSec);
+
 struct AiRunOptions {
   std::wstring exe;             // claude.exe (or a test double)
   std::vector<std::wstring> extraArgs;  // tests only: replaces the Claude arguments when non-empty

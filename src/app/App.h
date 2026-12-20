@@ -59,7 +59,7 @@ class App {
   void SavePrefs();
   void ReadOsAppearance();  // high contrast / transparency effects off: Pebble stays opaque
   void SetIdleOpacity(int percent, bool done);
-  // Ambient styling: read what is behind and around Pebble and ease its palette to suit it.
+  // Ambient styling: read what is around Pebble and ease its palette to suit it.
   bool SampleScreen(std::vector<uint32_t>& pixels);
   void SampleAmbient();
   void ApplyAmbience(const Ambience& a);
@@ -85,7 +85,7 @@ class App {
   void FinishRecording(std::vector<int16_t> samples);
   void SendAudio();
   void VoiceFail(const std::wstring& label, bool canRetry, bool needsKey = false);
-  void OpenSettings();
+  void OpenSettings(int page = -1);
   void OnVoiceMessage(WPARAM wp, LPARAM lp);
   void DiscardAudio();
   void TakeFocus();
@@ -155,6 +155,7 @@ class App {
   std::shared_ptr<ParseJob> aiJob_;
   int aiId_ = 0;
   bool aiSignInNoted_ = false;
+  bool aiSetupFlash_ = false;  // the message on show is a setup problem: clicking it opens AI settings
   int64_t undoCapture_ = 0;              // last capture that added tasks (tray menu and the flash's Undo)
 
   Anchor anchor_;

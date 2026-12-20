@@ -506,6 +506,7 @@ int SelfTest::Run() {
     const HWND sw = a_.settings_.hwnd();
     Check(sw && IsWindowVisible(sw) && a_.ui_.mode == Mode::Capsule && a_.ui_.voice == Voice::Off,
           "Add key opens Settings and closes the capture");
+    Check(a_.settings_.page() == SettingsWindow::kVoice, "Add key opens the Voice page");
     Check(a_.settings_.StatusText() == L"No key saved yet" && !IsWindowEnabled(a_.settings_.removeButton()),
           "Settings shows that no key is saved", a_.settings_.StatusText());
     RECT wr{};
@@ -515,6 +516,10 @@ int SelfTest::Run() {
     // Appearance: dragging the opacity slider previews the idle level live; using Pebble brings it back
     // to full; Windows' high contrast / transparency-off keeps it opaque. Startup never touches the
     // real sign-in entry from the self-test.
+    SendMessageW(sw, WM_COMMAND, MAKEWPARAM(110, BN_CLICKED), reinterpret_cast<LPARAM>(a_.settings_.tab(0)));
+    Check(a_.settings_.page() == SettingsWindow::kGeneral && IsWindowVisible(a_.settings_.slider()) &&
+              !IsWindowVisible(a_.settings_.edit()),
+          "the General tab shows appearance and hides the voice controls");
     HWND sl = a_.settings_.slider();
     Check(sl && IsWindowEnabled(sl) && SendMessageW(sl, TBM_GETPOS, 0, 0) == 100, "Settings shows the opacity slider");
     SendMessageW(sl, TBM_SETPOS, TRUE, 60);
@@ -548,6 +553,7 @@ int SelfTest::Run() {
     Check(!a_.ambientOn_ && !a_.settings_.ambient, "Match my background turns off from Settings");
     SendMessageW(sw, WM_COMMAND, MAKEWPARAM(106, BN_CLICKED), reinterpret_cast<LPARAM>(a_.settings_.ambientSwitch()));
     Check(a_.ambientOn_, "...and back on");
+    a_.settings_.ShowPage(SettingsWindow::kVoice);
     SetWindowTextW(a_.settings_.edit(), L"not a key");
     SendMessageW(sw, WM_COMMAND, IDOK, 0);
     Check(!HasDeepgramKey() && a_.settings_.ResultText().find(L"look like") != std::wstring::npos,
@@ -563,9 +569,34 @@ int SelfTest::Run() {
     Capture(L"12d-settings-saved", &wr);
     SendMessageW(sw, WM_COMMAND, 101 /*Remove key*/, 0);
     Check(!HasDeepgramKey() && a_.settings_.StatusText() == L"No key saved yet", "Remove key deletes it");
+
+    // AI sorting: the page asks Claude Code (and Codex) for their status. Only status commands run:
+    // nothing is sent to Claude and nothing is spent.
+    SendMessageW(sw, WM_COMMAND, MAKEWPARAM(112, BN_CLICKED), reinterpret_cast<LPARAM>(a_.settings_.tab(2)));
+    for (int i = 0; i < 300 && !a_.settings_.aiChecked(); ++i) Pump(100);
+    const EngineStatus real = CheckEngine(Engine::Claude);
+    const std::wstring ai = a_.settings_.AiText();
+    Check(a_.settings_.aiChecked(), "AI sorting checks Claude Code's status", ai);
+    Check(real.installed && real.signedIn ? ai.rfind(L"Ready", 0) == 0 : ai.rfind(L"Ready", 0) != 0,
+          "AI sorting reports what Claude Code itself says", ai);
+    Capture(L"12f-settings-ai", &wr);
     SendMessageW(sw, WM_COMMAND, IDCANCEL, 0);
     Pump(100);
     Check(a_.settings_.hwnd() == nullptr, "Close closes Settings");
+
+    // A sort that failed for a setup reason: clicking its message opens AI sorting.
+    a_.ShowFlash(L"In Inbox \u00b7 sign in to Claude Code", true, false, 4000);
+    a_.aiSetupFlash_ = true;
+    a_.Activate(Act::Title, 0, false);
+    Pump(300);
+    Check(a_.settings_.hwnd() && a_.settings_.page() == SettingsWindow::kAi && a_.ui_.mode == Mode::Capsule,
+          "clicking a sign-in message opens AI sorting");
+    if (a_.settings_.hwnd()) SendMessageW(a_.settings_.hwnd(), WM_COMMAND, IDCANCEL, 0);
+    Pump(100);
+    KillTimer(a_.hwnd_, 2);
+    a_.ui_.flash.clear();
+    a_.ui_.flashError = false;
+    a_.Render();
     DeleteDeepgramKey();
     SetDeepgramCredentialTarget(nullptr);
     a_.realVoice_ = false;
@@ -902,8 +933,18 @@ int SelfTest::Run() {
       if (ok1 && ok2 && shown.size() == hiddenPx.size())
         diff = Difference(AmbientPalette(Analyze(shown.data(), (int)shown.size())),
                           AmbientPalette(Analyze(hiddenPx.data(), (int)hiddenPx.size())));
-      Check(ok1 && ok2 && shown.size() == 512, "ambient: reads a small averaged image of the screen behind Pebble");
-      Check(diff < 0.01f, "ambient: Pebble never sees itself in what it reads", std::to_wstring(diff));
+      Check(ok1 && ok2 && shown.size() >= 24 && shown.size() == hiddenPx.size(),
+            "ambient: reads a small averaged image of the screen around Pebble", std::to_wstring(shown.size()) + L" cells");
+      auto avg = [](const std::vector<uint32_t>& v) {
+        uint64_t r = 0, g = 0, b = 0;
+        for (uint32_t p : v) r += (p >> 16) & 0xFF, g += (p >> 8) & 0xFF, b += p & 0xFF;
+        wchar_t t[32];
+        const size_t n = std::max<size_t>(1, v.size());
+        swprintf_s(t, L"%02X%02X%02X", unsigned(r / n), unsigned(g / n), unsigned(b / n));
+        return std::wstring(t);
+      };
+      Check(diff < 0.01f, "ambient: Pebble never sees itself in what it reads",
+            std::to_wstring(diff) + L" shown " + avg(shown) + L" hidden " + avg(hiddenPx));
       feed(0x2B2B2B);
       Pump(1700);
     }

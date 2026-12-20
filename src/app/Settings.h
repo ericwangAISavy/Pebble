@@ -1,6 +1,7 @@
 #pragma once
-// Settings window: appearance (idle opacity), startup, and the Deepgram key (checked, then stored in
-// Windows Credential Manager).
+// Settings window, in three pages: General (appearance, startup), Voice (the Deepgram key, checked then
+// stored in Windows Credential Manager) and AI sorting (whether Claude Code is installed and signed in,
+// with a way to sign in; Pebble never sees the credentials).
 #include <windows.h>
 #include <commctrl.h>
 #include <d2d1.h>
@@ -8,13 +9,17 @@
 
 #include <functional>
 #include <string>
+#include <vector>
+
+#include "../ai/Claude.h"
 
 namespace pebble {
 
 class SettingsWindow {
  public:
   ~SettingsWindow();
-  void Show(HWND owner, HICON icon);  // creates or brings forward, centred on the owner's monitor
+  enum Page { kGeneral = 0, kVoice = 1, kAi = 2 };
+  void Show(HWND owner, HICON icon, int page = -1);  // creates or brings forward; -1 keeps the current page
   void Close();
   HWND hwnd() const { return hwnd_; }
   bool skipCheck = false;  // self-test: store without asking Deepgram
@@ -36,6 +41,12 @@ class SettingsWindow {
   HWND startupSwitch() const { return switch_; }
   HWND ambientSwitch() const { return ambSwitch_; }
   std::wstring StatusText() const { return status_; }
+  int page() const { return page_; }
+  void ShowPage(int page);
+  HWND tab(int i) const { return tabs_[i]; }
+  bool aiReady() const { return aiChecked_ && claude_.installed && claude_.signedIn; }
+  bool aiChecked() const { return aiChecked_; }
+  std::wstring AiText() const;
   std::wstring ResultText() const { return result_; }
 
  private:
@@ -51,6 +62,10 @@ class SettingsWindow {
   void SetResult(const std::wstring& text, COLORREF color);
   void SetOpacityText();
   void ToggleStartup();
+  void CheckAi();
+  void ShowAi();
+  void SignIn();
+  void DrawTab(const DRAWITEMSTRUCT* d, int index);
   LRESULT DrawSlider(NMCUSTOMDRAW* cd);
   void DrawSwitch(const DRAWITEMSTRUCT* d, bool on);
   ID2D1DCRenderTarget* BeginD2D(HDC dc, const RECT& rc);
@@ -62,6 +77,14 @@ class SettingsWindow {
   HWND appearance_ = nullptr, opacityLabel_ = nullptr, opacityValue_ = nullptr, slider_ = nullptr,
        opacityNote_ = nullptr, startupTitle_ = nullptr, startupLabel_ = nullptr, switch_ = nullptr,
        ambLabel_ = nullptr, ambNote_ = nullptr, ambSwitch_ = nullptr;
+  HWND tabs_[3] = {};
+  HWND aiTitle_ = nullptr, aiDesc_ = nullptr, aiStatus_ = nullptr, aiDetail_ = nullptr, aiCheck_ = nullptr,
+       aiSignIn_ = nullptr, aiLink_ = nullptr, codexTitle_ = nullptr, codexStatus_ = nullptr;
+  std::vector<HWND> pages_[3];
+  int page_ = kGeneral;
+  EngineStatus claude_, codex_;
+  bool aiChecked_ = false, aiChecking_ = false, signingIn_ = false;
+  int aiGen_ = 0;
   Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
   Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> d2dRt_;
   HFONT body_ = nullptr, bold_ = nullptr, small_ = nullptr, strong_ = nullptr;

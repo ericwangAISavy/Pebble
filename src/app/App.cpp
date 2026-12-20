@@ -695,7 +695,7 @@ void App::OnAiMessage(WPARAM wp, LPARAM lp) {
     // Claude couldn't sort it: keep the whole capture as one Inbox task for today.
     items = {{Trim(cap.text).substr(0, 500), kInboxId, true, clock_->Now().day, false, 0}};
     switch (r->error) {
-      case AiError::NotInstalled: label = L"In Inbox \u00b7 Claude Code not found"; break;
+      case AiError::NotInstalled: label = L"In Inbox \u00b7 set up Claude Code"; break;
       case AiError::SignedOut: label = L"In Inbox \u00b7 sign in to Claude Code"; break;
       case AiError::Limit: label = L"In Inbox \u00b7 Claude limit reached"; break;
       case AiError::Timeout: label = L"In Inbox \u00b7 Claude timed out"; break;
@@ -703,10 +703,13 @@ void App::OnAiMessage(WPARAM wp, LPARAM lp) {
     }
     if (r->error == AiError::SignedOut && !aiSignInNoted_) {
       aiSignInNoted_ = true;
-      Notify(L"Claude Code is signed out", L"Captures go to Inbox until you run \"claude auth login\" in a terminal.");
+      Notify(L"Claude Code is signed out",
+             L"Captures go to Inbox until you sign in. Click Pebble's message, or open Settings > AI sorting.");
     }
   }
+  const bool setup = fallback && (r->error == AiError::NotInstalled || r->error == AiError::SignedOut);
   ApplyNow(cap.id, items, label, fallback);
+  aiSetupFlash_ = setup;  // after ApplyNow shows the message
   PumpAi();
   Render();
 }
@@ -858,21 +861,28 @@ void App::SetIdleOpacity(int percent, bool done) {
   Render();
 }
 
-// Reads a small, averaged image of the screen behind and just around Pebble. GDI's screen copy
-// leaves layered windows out unless asked (CAPTUREBLT), so Pebble never sees itself. The pixels stay
-// in memory for this call only; nothing is kept but the average colour.
+// Reads a small, averaged image of the screen just around Pebble. A screen copy includes Pebble's own
+// window, so every cell that touches it (shadow included) is dropped: Pebble responds to its
+// surroundings, never to itself. The pixels stay in memory for this call only; nothing is kept but
+// the average colour.
 bool App::SampleScreen(std::vector<uint32_t>& px) {
-  constexpr int kW = 32, kH = 16;
-  const int pad = static_cast<int>(std::lround(28 * scale_));
+  px.clear();
+  RECT win{};
+  if (!GetWindowRect(hwnd_, &win)) return false;
+  const int margin = static_cast<int>(std::lround(4 * scale_)) + 2;
+  InflateRect(&win, margin, margin);
+  const int pad = static_cast<int>(std::lround(90 * scale_));
   RECT r{visual_.l - pad, visual_.t - pad, visual_.r + pad, visual_.b + pad};
   MONITORINFO mi{sizeof(mi)};
   if (!GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) return false;
-  if (!IntersectRect(&r, &r, &mi.rcMonitor) || r.right - r.left < 8 || r.bottom - r.top < 8) return false;
+  if (!IntersectRect(&r, &r, &mi.rcMonitor) || r.right - r.left < 16 || r.bottom - r.top < 16) return false;
+  const int w = r.right - r.left, h = r.bottom - r.top;
+  const int gw = std::clamp(w / 8, 8, 96), gh = std::clamp(h / 8, 8, 64);  // cells of about 8 px
   HDC screen = GetDC(nullptr);
   if (!screen) return false;
   HDC mem = CreateCompatibleDC(screen);
   BITMAPINFO bi{};
-  bi.bmiHeader = {sizeof(BITMAPINFOHEADER), kW, -kH, 1, 32, BI_RGB};
+  bi.bmiHeader = {sizeof(BITMAPINFOHEADER), gw, -gh, 1, 32, BI_RGB};
   void* bits = nullptr;
   HBITMAP dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
   bool ok = false;
@@ -880,18 +890,25 @@ bool App::SampleScreen(std::vector<uint32_t>& px) {
     HGDIOBJ old = SelectObject(mem, dib);
     SetStretchBltMode(mem, HALFTONE);
     SetBrushOrgEx(mem, 0, 0, nullptr);
-    ok = StretchBlt(mem, 0, 0, kW, kH, screen, r.left, r.top, r.right - r.left, r.bottom - r.top, SRCCOPY) != 0;
+    ok = StretchBlt(mem, 0, 0, gw, gh, screen, r.left, r.top, w, h, SRCCOPY) != 0;
     GdiFlush();
     if (ok) {
-      px.assign(static_cast<const uint32_t*>(bits), static_cast<const uint32_t*>(bits) + kW * kH);
-      for (auto& p : px) p &= 0xFFFFFF;
+      const auto* p = static_cast<const uint32_t*>(bits);
+      for (int y = 0; y < gh; ++y)
+        for (int x = 0; x < gw; ++x) {
+          // This cell's area on screen (a cell touching Pebble may have averaged some of it in).
+          const RECT cell{r.left + x * w / gw - 1, r.top + y * h / gh - 1, r.left + (x + 1) * w / gw + 1,
+                          r.top + (y + 1) * h / gh + 1};
+          RECT hit;
+          if (!IntersectRect(&hit, &cell, &win)) px.push_back(p[y * gw + x] & 0xFFFFFF);
+        }
     }
     SelectObject(mem, old);
     DeleteObject(dib);
   }
   DeleteDC(mem);
   ReleaseDC(nullptr, screen);
-  return ok;
+  return ok && px.size() >= 24;
 }
 
 void App::SampleAmbient() {
@@ -934,7 +951,7 @@ bool App::SetStartWithWindows(bool on) {
 }
 
 // Settings is a normal window: it takes focus because you asked for it.
-void App::OpenSettings() {
+void App::OpenSettings(int page) {
   settings_.opacity = static_cast<int>(std::lround(idleOpacity_ * 100));
   settings_.opacityLocked = osOpaque_;
   settings_.startup = opt_.selfTest || !persistent_ ? false : StartupEnabled(ThisExe());
@@ -943,7 +960,7 @@ void App::OpenSettings() {
   settings_.ambient = ambientOn_;
   settings_.onAmbient = [this](bool on) { SetAmbientOn(on); };
   if (ui_.mode != Mode::Capsule) Collapse(false);  // a draft in the field is kept
-  settings_.Show(hwnd_, icon_);
+  settings_.Show(hwnd_, icon_, page);
 }
 
 void App::ConfirmVoice() {
@@ -1072,6 +1089,10 @@ void App::Activate(Act act, int arg, bool fromKeyboard) {
         SavePrefs();
         break;
       }
+      if (aiSetupFlash_ && !ui_.flash.empty() && ui_.mode == Mode::Capsule) {  // "sign in to Claude Code": go fix it
+        aiSetupFlash_ = false;
+        return OpenSettings(SettingsWindow::kAi);
+      }
       if (ui_.mode == Mode::Capsule) return Expand();
       if (ui_.mode == Mode::Panel && act == Act::Title) return Collapse(true);  // the capsule toggles the list
       break;
@@ -1149,7 +1170,7 @@ void App::Activate(Act act, int arg, bool fromKeyboard) {
       break;
     case Act::VoiceSetup:
       StopVoice();
-      OpenSettings();
+      OpenSettings(SettingsWindow::kVoice);
       return;
     case Act::VoiceType:
       StopVoice();
@@ -1602,6 +1623,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
           ui_.flashError = false;
           ui_.flashUndo = false;
           ui_.flashBusy = false;
+          aiSetupFlash_ = false;
           if (aiJob_) ShowSorting();
           Render();
           break;

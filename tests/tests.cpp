@@ -608,6 +608,28 @@ static void TestUndoAndMigration() {
   RemoveDb(path);
 }
 
+// ---------------------------------------------------------------- AI setup and grounding
+
+static void TestAiSetup() {
+  auto items = [](std::initializer_list<const wchar_t*> titles) {
+    std::vector<AiItem> v;
+    for (auto t : titles) v.push_back(AiItem{t});
+    return v;
+  };
+  const std::wstring note = L"Buy eggs and milk, then call James tomorrow at three PM";
+  CHECK(Grounded(items({L"Buy eggs", L"Buy milk", L"Call James"}), note));
+  CHECK(Grounded(items({L"Calling James"}), note));                       // a different form of the same word
+  CHECK(!Grounded(items({L"Email Sara the budget"}), L"'Buy"));            // invented from nothing
+  CHECK(!Grounded(items({L"Buy eggs", L"Book flights to Paris"}), note));  // one invented item is enough to refuse
+  CHECK(Grounded(items({L"\u4e70\u9e21\u86cb"}), L"\u660e\u5929\u4e70\u9e21\u86cb"));  // no spaces: by character
+  CHECK(Grounded({}, note));
+
+  const int64_t now = (DaysFromCivil(2026, 12, 20) * 86400) + 12 * 3600;
+  CHECK(DaysUntilIso(L"2027-01-16T02:53:17.167Z", now) == 26);
+  CHECK(DaysUntilIso(L"2026-12-19T00:00:00Z", now) == -2);
+  CHECK(DaysUntilIso(L"junk", now) < -1000);
+}
+
 // ---------------------------------------------------------------- ambient styling
 
 static void TestAmbient() {
@@ -763,6 +785,7 @@ int wmain(int argc, wchar_t** argv) {
   TestMotion();
   TestStartup();
   TestAmbient();
+  TestAiSetup();
   std::printf("%d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

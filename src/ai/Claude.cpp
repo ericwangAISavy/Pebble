@@ -470,9 +470,223 @@ AiResult ParseJob::Run(const std::wstring& note, const std::vector<std::wstring>
   if (timedOut) return done(Fail(AiError::Timeout, L"no answer in time"));
   if (tooBig) return done(Fail(AiError::BadOutput, L"output too large"));
   AiResult r = ReadClaudeOutput(out, now);
+  if (r.error == AiError::None && !Grounded(r.items, note)) {
+    r.error = AiError::BadOutput;  // looks invented: keep the capture as written instead
+    r.detail = L"result doesn't match the note";
+    r.items.clear();
+  }
   if (opt.keepRaw) r.raw = out;
   if (r.error == AiError::Failed && out.empty()) r.detail = L"claude exited with code " + std::to_wstring(code);
   return done(std::move(r));
+}
+
+// ---------------------------------------------------------------- grounding
+
+namespace {
+std::vector<std::wstring> Words(const std::wstring& s) {
+  std::vector<std::wstring> out;
+  std::wstring cur;
+  auto flush = [&] {
+    if (cur.size() >= 3) out.push_back(cur.substr(0, 5));  // a short stem: "calls" matches "call"
+    cur.clear();
+  };
+  for (wchar_t ch : s) {
+    if (ch >= 0x2E80) {  // CJK and similar: each character counts on its own
+      flush();
+      out.push_back(std::wstring(1, ch));
+    } else if (iswalnum(ch)) {
+      cur += static_cast<wchar_t>(towlower(ch));
+    } else {
+      flush();
+    }
+  }
+  flush();
+  return out;
+}
+bool SharesWord(const std::vector<std::wstring>& a, const std::vector<std::wstring>& b) {
+  for (auto& x : a)
+    for (auto& y : b) {
+      const size_t n = std::min<size_t>({x.size(), y.size(), 4});
+      if (x.size() == 1 || y.size() == 1 ? x == y : x.compare(0, n, y, 0, n) == 0) return true;
+    }
+  return false;
+}
+}  // namespace
+
+bool Grounded(const std::vector<AiItem>& items, const std::wstring& note) {
+  const auto noteWords = Words(note);
+  for (const AiItem& it : items)
+    if (!SharesWord(Words(it.title), noteWords)) return false;
+  return true;
+}
+
+// ---------------------------------------------------------------- setup status
+
+namespace {
+
+// Runs a short status command with no window and returns what it printed.
+bool RunCapture(const std::wstring& exe, const std::vector<std::wstring>& args, int timeoutMs, std::string& out,
+                DWORD& code) {
+  out.clear();
+  code = 1;
+  std::wstring cmd = QuoteArg(exe);
+  for (auto& a : args) cmd += L" " + QuoteArg(a);
+  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+  HANDLE outR = nullptr, outW = nullptr;
+  if (!CreatePipe(&outR, &outW, &sa, 0)) return false;
+  SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
+  HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                           OPEN_EXISTING, 0, nullptr);
+  STARTUPINFOW si{sizeof(si)};
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = nul;
+  si.hStdOutput = outW;
+  si.hStdError = outW;
+  PROCESS_INFORMATION pi{};
+  std::wstring env = ChildEnvironment();
+  const std::wstring dir = WorkDir();
+  HANDLE job = CreateJobObjectW(nullptr, nullptr);
+  if (job) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+  }
+  const BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                                 CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                                 env.size() > 1 ? env.data() : nullptr, dir.empty() ? nullptr : dir.c_str(), &si, &pi);
+  CloseHandle(outW);
+  if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+  if (!ok) {
+    CloseHandle(outR);
+    if (job) CloseHandle(job);
+    return false;
+  }
+  if (job) AssignProcessToJobObject(job, pi.hProcess);
+  ResumeThread(pi.hThread);
+  CloseHandle(pi.hThread);
+  const ULONGLONG start = GetTickCount64();
+  char buf[2048];
+  bool timedOut = false;
+  for (;;) {
+    DWORD avail = 0;
+    const BOOL peek = PeekNamedPipe(outR, nullptr, 0, nullptr, &avail, nullptr);
+    if (peek && avail) {
+      DWORD got = 0;
+      if (!ReadFile(outR, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) || !got) break;
+      if (out.size() < 256 * 1024) out.append(buf, got);
+      continue;
+    }
+    if (!peek) break;
+    if (GetTickCount64() - start > static_cast<ULONGLONG>(timeoutMs)) {
+      timedOut = true;
+      break;
+    }
+    WaitForSingleObject(pi.hProcess, 20);
+  }
+  if (timedOut && job) TerminateJobObject(job, 1);
+  WaitForSingleObject(pi.hProcess, 3000);
+  GetExitCodeProcess(pi.hProcess, &code);
+  CloseHandle(pi.hProcess);
+  CloseHandle(outR);
+  if (job) CloseHandle(job);
+  return !timedOut;
+}
+
+std::wstring FirstLine(const std::string& s) {
+  std::wstring w = Widen(s);
+  const size_t e = w.find_first_of(L"\r\n");
+  w = w.substr(0, e);
+  while (!w.empty() && iswspace(w.back())) w.pop_back();
+  return w.substr(0, 80);
+}
+
+bool Exists(const std::wstring& p) { return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+}  // namespace
+
+int DaysUntilIso(const std::wstring& iso, int64_t nowUnix) {
+  int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+  if (swscanf_s(iso.c_str(), L"%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) < 3) return -1000000;
+  const int64_t t = DaysFromCivil(y, static_cast<unsigned>(mo), static_cast<unsigned>(d)) * 86400 + h * 3600 + mi * 60 + se;
+  const int64_t diff = t - nowUnix;
+  return static_cast<int>(diff >= 0 ? diff / 86400 : -((-diff + 86399) / 86400));
+}
+
+std::wstring FindCodex() {
+  wchar_t buf[MAX_PATH];
+  if (SearchPathW(nullptr, L"codex.exe", nullptr, MAX_PATH, buf, nullptr)) return buf;
+  // npm's global install keeps the native binary inside the package.
+  wchar_t* roaming = nullptr;
+  std::wstring base;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roaming)))
+    base = std::wstring(roaming) + L"\\npm\\node_modules\\@openai\\codex\\vendor\\";
+  CoTaskMemFree(roaming);
+  for (const wchar_t* arch : {L"x86_64-pc-windows-msvc", L"aarch64-pc-windows-msvc"}) {
+    const std::wstring p = base + arch + L"\\codex\\codex.exe";
+    if (!base.empty() && Exists(p)) return p;
+  }
+  return {};
+}
+
+EngineStatus CheckEngine(Engine e) {
+  EngineStatus st;
+  st.engine = e;
+  st.exe = e == Engine::Claude ? FindClaude() : FindCodex();
+  st.installed = !st.exe.empty();
+  const wchar_t* name = e == Engine::Claude ? L"Claude Code" : L"Codex";
+  if (!st.installed) {
+    st.problem = std::wstring(name) + L" isn\u2019t installed on this PC.";
+    return st;
+  }
+  std::string out;
+  DWORD code = 1;
+  if (RunCapture(st.exe, {L"--version"}, 15000, out, code) && code == 0) st.version = FirstLine(out);
+  if (e == Engine::Claude) {
+    if (RunCapture(st.exe, {L"auth", L"status", L"--json"}, 20000, out, code)) {
+      Json j;
+      if (ParseJson(Widen(out), j) && j.type == Json::Type::Object) {
+        st.signInKnown = true;
+        const Json* in = j.Get(L"loggedIn");
+        st.signedIn = in && in->type == Json::Type::Bool && in->b;
+        for (const wchar_t* k : {L"planTier", L"subscriptionType"})
+          if (const Json* p = j.Get(k); p && p->IsString() && !p->s.empty() && st.plan.empty()) {
+            st.plan = p->s;
+            st.plan[0] = static_cast<wchar_t>(towupper(st.plan[0]));
+          }
+        if (const Json* x = j.Get(L"loginExpiresAt"); x && x->IsString()) {
+          FILETIME ft;
+          GetSystemTimeAsFileTime(&ft);
+          const int64_t unix = static_cast<int64_t>(((static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) /
+                                                    10000000ULL) - 11644473600LL;
+          st.daysLeft = DaysUntilIso(x->s, unix);
+        }
+      }
+    }
+    if (!st.signInKnown) st.problem = L"Pebble couldn\u2019t ask Claude Code whether you\u2019re signed in.";
+    else if (!st.signedIn) st.problem = L"Claude Code isn\u2019t signed in.";
+  } else {
+    // Codex: "codex login status" exits 0 when signed in.
+    if (RunCapture(st.exe, {L"login", L"status"}, 20000, out, code)) {
+      st.signInKnown = true;
+      st.signedIn = code == 0;
+    }
+    st.problem = L"Pebble sorts with Claude Code. Codex support needs a separate check on this PC first.";
+  }
+  return st;
+}
+
+HANDLE StartSignIn(Engine e) {
+  const std::wstring exe = e == Engine::Claude ? FindClaude() : FindCodex();
+  if (exe.empty()) return nullptr;
+  std::wstring cmd = QuoteArg(exe) + (e == Engine::Claude ? L" auth login" : L" login");
+  STARTUPINFOW si{sizeof(si)};
+  PROCESS_INFORMATION pi{};
+  std::wstring env = ChildEnvironment();
+  if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+                      env.size() > 1 ? env.data() : nullptr, nullptr, &si, &pi))
+    return nullptr;
+  CloseHandle(pi.hThread);
+  return pi.hProcess;
 }
 
 }  // namespace pebble
