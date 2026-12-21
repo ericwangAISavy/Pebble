@@ -416,7 +416,27 @@ void TaskEditor::DrawSegment(const DRAWITEMSTRUCT* d, int group, int i) {
   SetTextColor(dc, Rgb(on ? theme::TextPrimary : theme::TextSecondary));
   HGDIOBJ of = SelectObject(dc, on ? strong_ : body_);
   RECT tr = d->rcItem;
-  if (on) {  // a small mark in the segment's colour before the word
+  if (group == 0) {  // the same signal bars as the list, before the word
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, kSegNames[group][i], static_cast<int>(wcslen(kSegNames[group][i])), &sz);
+    const int level = 3 - i, bw = Px(3.f), gap = Px(1.6f), iconW = 3 * bw + 2 * gap;
+    const int x0 = (tr.left + tr.right - sz.cx - iconW - Px(7)) / 2, base = (tr.top + tr.bottom) / 2 + Px(5.5f);
+    const uint32_t lit = i == 0 ? theme::HighCol : on ? theme::TextPrimary : theme::TextSecondary;
+    const uint32_t back = on ? theme::base::Card : theme::base::Field;
+    auto mix = [](uint32_t a, uint32_t b, float f) {
+      auto ch = [&](int sh) { return static_cast<uint32_t>(((a >> sh) & 255) * f + ((b >> sh) & 255) * (1 - f)) << sh; };
+      return ch(16) | ch(8) | ch(0);
+    };
+    for (int k = 0; k < 3; ++k) {
+      const int h = Px(5.f + 3.f * k), x = x0 + k * (bw + gap);
+      RECT br{x, base - h, x + bw, base};
+      HBRUSH b = CreateSolidBrush(Rgb(k < level ? lit : mix(theme::TextSecondary, back, 0.25f)));
+      FillRect(dc, &br, b);
+      DeleteObject(b);
+    }
+    tr.left = x0 + iconW + Px(7);
+    tr.right = tr.left + sz.cx + Px(2);
+  } else if (on) {  // a small mark in the segment's colour before the word
     SIZE sz{};
     GetTextExtentPoint32W(dc, kSegNames[group][i], static_cast<int>(wcslen(kSegNames[group][i])), &sz);
     const int cx = (tr.left + tr.right - sz.cx) / 2 - Px(9), cy = (tr.top + tr.bottom) / 2, r = Px(3.5f);

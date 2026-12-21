@@ -123,9 +123,12 @@ class App {
   // offers Undo in the capsule. Returns false (and says so) when the change couldn't be saved.
   bool EditTask(int id, int fields, const std::function<void(Task&)>& change, const std::wstring& label);
   void DeleteTask(int id);
-  // The task menu: priority, deadline, urgency, list, edit and delete. deadlineOnly: just the deadline
-  // choices (from the row's deadline chip). at: screen point; when null, under the task's row.
-  void ShowTaskMenu(int id, bool deadlineOnly, const POINT* at);
+  // The task menu: priority, deadline, urgency, list, edit and delete. part: the whole menu, or just the
+  // deadline choices (the row's deadline chip) or the priority choices (its priority icon). at: screen
+  // point; when null, under the task's row (or the chip or icon).
+  enum class MenuPart { All, Deadline, Priority };
+  void ShowTaskMenu(int id, MenuPart part, const POINT* at);
+  void SetPriority(int id, int priority);
   void OpenEditor(int id);
   bool RowScreenPoint(int id, Act act, POINT& pt) const;
   UINT TrackMenu(HMENU m, POINT pt);

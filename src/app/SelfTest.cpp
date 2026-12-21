@@ -96,7 +96,42 @@ int SelfTest::RunShots() {
   Capture(L"p7-row-hover", nullptr, 200);
   Check(Find(Act::RowMore, deck) != nullptr, "pointing at a row brings in its task menu button");
   Check(Find(Act::RowDue, deck) != nullptr, "the deadline chip opens the deadline choices");
+  const Hit* pri = Find(Act::RowPriority, deck);
+  Check(pri != nullptr && pri->label == L"Priority: High", "every open task shows its priority icon",
+        pri ? pri->label : L"");
   a_.ui_.hoverAct = Act::None;
+  // The number keys set the priority of the focused task, with Undo.
+  a_.ui_.focusAct = Act::Row, a_.ui_.focusArg = deck, a_.ui_.fieldFocused = false;
+  a_.OnKey('3');
+  const Task* kt = a_.store_.Find(deck);
+  Check(kt && kt->priority == kLow && (kt->setBy & kSetPriority), "pressing 3 on a focused task makes it Low");
+  a_.OnKey('1');
+  kt = a_.store_.Find(deck);
+  Check(kt && kt->priority == kHigh, "pressing 1 makes it High again");
+  a_.ui_.focusAct = Act::None;
+  a_.Render();
+  // Typed tags light up in the add field as they'll be read.
+  a_.ui_.fieldFocused = true;
+  a_.ui_.edit.text = L"#work Review the PR !high ^fri";
+  a_.ui_.edit.caret = a_.ui_.edit.anchor = a_.ui_.edit.text.size();
+  {
+    const auto tags = FindTags(a_.store_, a_.ui_.edit.text, a_.clock_->Now().day);
+    Check(tags.size() == 3, "the add field finds the list, priority and deadline tags",
+          std::to_wstring(tags.size()));
+  }
+  for (int i = 0; i < 6; ++i) {
+    a_.Render();
+    Pump(30);
+  }
+  Capture(L"p7b-field-tags", nullptr, 200);
+  a_.ui_.edit.text.clear();
+  a_.ui_.edit.caret = a_.ui_.edit.anchor = 0;
+  const bool wasActive = a_.ui_.active;
+  a_.ui_.active = true;  // the hint shows while the field has the caret
+  a_.Render();
+  Capture(L"p7c-field-hint", nullptr, 200);
+  a_.ui_.active = wasActive;
+  a_.ui_.fieldFocused = false;
   // Task details beside the list.
   a_.OpenEditor(deck);
   Pump(400);

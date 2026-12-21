@@ -515,7 +515,7 @@ std::wstring WhenText(int64_t day, bool hasTime, int minute) {
 }
 
 // Takes "!high", "!!", "!urgent" and "^deadline" tags out of the text. Unknown tags stay as written.
-static void ReadTags(std::wstring& text, int64_t today, ParsedCapture& p) {
+static void ReadTags(std::wstring& text, int64_t today, ParsedCapture& p, std::vector<TagSpan>* spans = nullptr) {
   std::wstring out;
   size_t i = 0;
   const size_t n = text.size();
@@ -534,12 +534,15 @@ static void ReadTags(std::wstring& text, int64_t today, ParsedCapture& p) {
       bool used = false;
       if (text[i] == L'!') {
         const std::wstring a = Lower(arg);
+        TagKind kind = TagKind::Priority;
         if (a == L"!" || a == L"high" || a == L"h" || a == L"hi") p.priority = kHigh, used = true;
         else if (a == L"med" || a == L"medium" || a == L"m") p.priority = kMedium, used = true;
         else if (a == L"low" || a == L"l" || a == L"lo") p.priority = kLow, used = true;
-        else if (a == L"urgent" || a == L"u" || a == L"asap") p.urgent = true, used = true;
+        else if (a == L"urgent" || a == L"u" || a == L"asap") p.urgent = true, used = true, kind = TagKind::Urgent;
+        if (used && spans) spans->push_back({i, j - i, kind});
       } else if (int64_t d = 0; today && ReadDayWords(arg, today, d)) {
         p.hasDue = true, p.dueDay = d, used = true;
+        if (spans) spans->push_back({i, j - i, TagKind::Deadline});
       }
       if (used) {
         p.explicitTags = true;
@@ -553,6 +556,32 @@ static void ReadTags(std::wstring& text, int64_t today, ParsedCapture& p) {
   for (wchar_t c : out)
     if (!(std::iswspace(c) && !collapsed.empty() && std::iswspace(collapsed.back()))) collapsed += c;
   text = Trim(collapsed);
+}
+
+std::vector<TagSpan> FindTags(const Store& s, const std::wstring& text, int64_t today) {
+  std::vector<TagSpan> spans;
+  std::wstring copy = text;
+  ParsedCapture p;
+  ReadTags(copy, today, p, &spans);
+  // The list tag counts only as the first word that isn't another tag, and only for a list that exists.
+  size_t i = 0;
+  while (i < text.size()) {
+    while (i < text.size() && std::iswspace(text[i])) ++i;
+    size_t j = i;
+    while (j < text.size() && !std::iswspace(text[j])) ++j;
+    if (i >= text.size()) break;
+    const bool isTag = std::any_of(spans.begin(), spans.end(), [&](const TagSpan& t) { return t.start == i; });
+    if (isTag) {
+      for (auto& t : spans)
+        if (t.start == i) j = t.start + t.length;
+      i = j;
+      continue;
+    }
+    if (text[i] == L'#' && j > i + 1 && s.MatchCategory(text.substr(i + 1, j - i - 1)) >= 0)
+      spans.push_back({i, j - i, TagKind::List});
+    break;
+  }
+  return spans;
 }
 
 ParsedCapture ParseCapture(const Store& s, const std::wstring& text, int64_t today) {

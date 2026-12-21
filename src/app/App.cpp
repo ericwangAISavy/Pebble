@@ -869,24 +869,36 @@ void AddDeadlineItems(HMENU m, const Task& t, const LocalTime& now) {
 }
 }  // namespace
 
-void App::ShowTaskMenu(int id, bool deadlineOnly, const POINT* at) {
+void App::SetPriority(int id, int priority) {
+  const wchar_t* name = priority == kHigh ? L"High" : priority == kLow ? L"Low" : L"Medium";
+  EditTask(id, kSetPriority, [&](Task& x) { x.priority = priority; }, std::wstring(name) + L" priority");
+}
+
+void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
+  const bool deadlineOnly = part == MenuPart::Deadline, priorityOnly = part == MenuPart::Priority;
   const Task* tp = store_.Find(id);
   if (!tp) return;
   const Task t = *tp;
   const LocalTime now = clock_->Now();
   POINT pt{};
   if (at) pt = *at;
-  else if (!RowScreenPoint(id, deadlineOnly ? Act::RowDue : Act::Row, pt)) GetCursorPos(&pt);
+  else if (!RowScreenPoint(id, deadlineOnly ? Act::RowDue : priorityOnly ? Act::RowPriority : Act::Row, pt))
+    GetCursorPos(&pt);
 
   HMENU m = CreatePopupMenu();
-  HMENU due = deadlineOnly ? m : CreatePopupMenu();
-  AddDeadlineItems(due, t, now);
-  if (!deadlineOnly) {
+  const UINT radio = MFT_RADIOCHECK;
+  // The number keys set priority on a focused task; the menu shows them as shortcuts.
+  auto addPriority = [&](HMENU pri) {
+    AppendMenuW(pri, MF_STRING | radio | (t.priority == kHigh ? MF_CHECKED : 0), kTmHigh, L"High\t1");
+    AppendMenuW(pri, MF_STRING | radio | (t.priority == kMedium ? MF_CHECKED : 0), kTmMedium, L"Medium\t2");
+    AppendMenuW(pri, MF_STRING | radio | (t.priority == kLow ? MF_CHECKED : 0), kTmLow, L"Low\t3");
+  };
+  if (priorityOnly) addPriority(m);
+  HMENU due = deadlineOnly ? m : priorityOnly ? nullptr : CreatePopupMenu();
+  if (due) AddDeadlineItems(due, t, now);
+  if (part == MenuPart::All) {
     HMENU pri = CreatePopupMenu(), urg = CreatePopupMenu(), list = CreatePopupMenu();
-    const UINT radio = MFT_RADIOCHECK;
-    AppendMenuW(pri, MF_STRING | radio | (t.priority == kHigh ? MF_CHECKED : 0), kTmHigh, L"High");
-    AppendMenuW(pri, MF_STRING | radio | (t.priority == kMedium ? MF_CHECKED : 0), kTmMedium, L"Medium");
-    AppendMenuW(pri, MF_STRING | radio | (t.priority == kLow ? MF_CHECKED : 0), kTmLow, L"Low");
+    addPriority(pri);
     Task autoT = t;
     autoT.urgency = kUrgencyAuto;
     const std::wstring autoLabel = L"Automatic \u2014 " + UrgencyReason(autoT, now);
@@ -920,13 +932,10 @@ void App::ShowTaskMenu(int id, bool deadlineOnly, const POINT* at) {
       if (x.hasStart && x.startDay > d) x.hasStart = false;
     }, std::wstring(L"Due ") + label);
   };
-  const auto setPri = [&](int p, const wchar_t* name) {
-    EditTask(id, kSetPriority, [&](Task& x) { x.priority = p; }, std::wstring(name) + L" priority");
-  };
   switch (cmd) {
-    case kTmHigh: setPri(kHigh, L"High"); break;
-    case kTmMedium: setPri(kMedium, L"Medium"); break;
-    case kTmLow: setPri(kLow, L"Low"); break;
+    case kTmHigh: SetPriority(id, kHigh); break;
+    case kTmMedium: SetPriority(id, kMedium); break;
+    case kTmLow: SetPriority(id, kLow); break;
     case kTmDueToday: setDue(L"today", L"today"); break;
     case kTmDueTomorrow: setDue(L"tomorrow", L"tomorrow"); break;
     case kTmDueWeek: setDue(L"this week", L"end of this week"); break;
@@ -1521,10 +1530,13 @@ void App::Activate(Act act, int arg, bool fromKeyboard) {
       UndoLast();
       return;
     case Act::RowMore:
-      ShowTaskMenu(arg, false, nullptr);
+      ShowTaskMenu(arg, MenuPart::All, nullptr);
       return;
     case Act::RowDue:
-      ShowTaskMenu(arg, true, nullptr);
+      ShowTaskMenu(arg, MenuPart::Deadline, nullptr);
+      return;
+    case Act::RowPriority:
+      ShowTaskMenu(arg, MenuPart::Priority, nullptr);
       return;
     default:
       break;
@@ -1722,11 +1734,20 @@ bool App::OnKey(WPARAM vk) {
       return true;
     case '1': case '2': case '3':
       if (ctrl && ui_.mode == Mode::Panel) { Activate(Act::Tab, static_cast<int>(vk - '1'), true); return true; }
+      // On a focused task: 1 High, 2 Medium, 3 Low.
+      if (!ctrl && ui_.mode == Mode::Panel && ui_.focusAct == Act::Row && !ui_.fieldFocused) {
+        const Task* t = store_.Find(ui_.focusArg);
+        if (t && !t->done) {
+          const int p = vk == '1' ? kHigh : vk == '2' ? kMedium : kLow;
+          if (t->priority != p) SetPriority(ui_.focusArg, p);
+          return true;
+        }
+      }
       return false;
     case VK_APPS:  // also Shift+F10
       if (ui_.mode == Mode::Panel && ui_.focusAct == Act::Row) {
         const Task* t = store_.Find(ui_.focusArg);
-        if (t && !t->done) ShowTaskMenu(ui_.focusArg, false, nullptr);
+        if (t && !t->done) ShowTaskMenu(ui_.focusArg, MenuPart::All, nullptr);
         return true;
       }
       return false;
@@ -1977,10 +1998,11 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       GetCursorPos(&pt);
       const D2D1_POINT_2F p = ClientToDip(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
       const Hit* h = ui_.mode == Mode::Panel ? HitAt(p.x, p.y) : nullptr;
-      if (h && (h->act == Act::Row || h->act == Act::Check || h->act == Act::RowMore || h->act == Act::RowDue)) {
+      if (h && (h->act == Act::Row || h->act == Act::Check || h->act == Act::RowMore || h->act == Act::RowDue ||
+                h->act == Act::RowPriority)) {
         const Task* t = store_.Find(h->arg);
         if (t && !t->done) {
-          ShowTaskMenu(h->arg, false, &pt);
+          ShowTaskMenu(h->arg, MenuPart::All, &pt);
           return 0;
         }
       }

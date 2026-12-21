@@ -582,6 +582,24 @@ static void TestClaudeParsing() {
     CHECK(ReadWhen(w, today, d, hasTime, minute) && d == today + 6 && hasTime && minute == 17 * 60);
     CHECK(ReadWhen(WhenText(today + 40, false, 0), today, d, hasTime, minute) && d == today + 40 && !hasTime);
   }
+  // The add field finds the same tags the capture reads.
+  {
+    Store s;
+    LoadFixture(s, FixtureKind::Preview, today);  // has the Work list
+    auto tags = FindTags(s, L"#work Review PR !high ^fri", today);
+    CHECK(tags.size() == 3);
+    bool list = false, pri = false, due = false;
+    for (auto& t : tags) {
+      if (t.kind == TagKind::List) list = t.start == 0 && t.length == 5;
+      if (t.kind == TagKind::Priority) pri = t.start == 16 && t.length == 5;
+      if (t.kind == TagKind::Deadline) due = t.start == 22 && t.length == 4;
+    }
+    CHECK(list && pri && due);
+    tags = FindTags(s, L"!urgent #work call ^\"next week\"", today);
+    CHECK(tags.size() == 3 && tags[0].kind == TagKind::Urgent);
+    CHECK(FindTags(s, L"Email #work about !nothing ^someday", today).empty());  // not where or what it reads
+    CHECK(FindTags(s, L"#nosuchlist call", today).empty());
+  }
   // Deadline words and urgency reasons as the list and the details window show them.
   {
     const LocalTime at = At(today, 14, 0);

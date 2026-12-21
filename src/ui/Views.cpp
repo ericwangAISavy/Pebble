@@ -117,6 +117,12 @@ void DrawField(ViewCtx& c, D2D1_RECT_F rect, const std::wstring& placeholder) {
   if (ui.edit.text.empty()) {
     ui.fieldScrollX = 0;
     c.g.Text(placeholder, Font::Body, rect, caretOn ? TextTertiary : TextSecondary);
+    // While it has the caret, the empty field shows the shortcuts it understands.
+    if (caretOn && placeholder == L"Add a task") {
+      const float px = rect.left + c.g.TextWidth(placeholder, Font::Body) + 14;
+      if (px + 90 < rect.right)
+        c.g.Text(L"#list  !high  ^fri", Font::Small, R(px, rect.top, rect.right, rect.bottom), TextTertiary, 0.75f);
+    }
   } else {
     auto layout = c.g.Layout(ui.edit.text, Font::Body, 10000.f, rect.bottom - rect.top);
     DWRITE_TEXT_METRICS tm{};
@@ -141,6 +147,26 @@ void DrawField(ViewCtx& c, D2D1_RECT_F rect, const std::wstring& placeholder) {
                                              static_cast<UINT32>(ui.edit.SelEnd() - ui.edit.SelStart()), ox,
                                              rect.top, ms.data(), count, &count)))
         for (auto& m : ms) c.g.FillRR(R(m.left, mid - 10, m.left + m.width, mid + 10), 3, Accent, 0.32f);
+    }
+    // Typed tags show as they'll be read: a soft pill in their colour behind each one. (Each colour
+    // needs its own brush: Gfx::Brush is one brush recoloured per call.)
+    std::vector<ComPtr<ID2D1SolidColorBrush>> tagBrushes;
+    for (const TagSpan& t : FindTags(c.store, ui.edit.text, c.now.day)) {
+      const uint32_t col = t.kind == TagKind::List ? Accent : t.kind == TagKind::Deadline ? Cyan
+                         : t.kind == TagKind::Urgent ? UrgentCol : HighCol;
+      const DWRITE_TEXT_RANGE range{static_cast<UINT32>(t.start), static_cast<UINT32>(t.length)};
+      UINT32 count = 0;
+      layout->HitTestTextRange(range.startPosition, range.length, ox, rect.top, nullptr, 0, &count);
+      std::vector<DWRITE_HIT_TEST_METRICS> ms(count);
+      if (count && SUCCEEDED(layout->HitTestTextRange(range.startPosition, range.length, ox, rect.top, ms.data(), count,
+                                                      &count)))
+        for (auto& m : ms) c.g.FillRR(R(m.left - 2, mid - 11, m.left + m.width + 2, mid + 11), 6, col, 0.18f);
+      ComPtr<ID2D1SolidColorBrush> br;
+      const D2D1_COLOR_F cf = D2D1::ColorF(((col >> 16) & 255) / 255.f, ((col >> 8) & 255) / 255.f, (col & 255) / 255.f);
+      if (SUCCEEDED(c.g.Rt()->CreateSolidColorBrush(cf, &br))) {
+        layout->SetDrawingEffect(br.Get(), range);
+        tagBrushes.push_back(br);
+      }
     }
     c.g.Rt()->DrawTextLayout(D2D1::Point2F(ox, rect.top), layout.Get(), c.g.Brush(TextPrimary));
     c.g.Rt()->PopAxisAlignedClip();
@@ -629,6 +655,21 @@ std::wstring RowTimeLabel(const Task& t, const LocalTime& now, Tab tab) {
   return t.hasTime ? FormatClock(t.minute) : L"";
 }
 
+// A task's priority as signal bars, the way issue trackers show it: three for High (amber), two for
+// Medium, one for Low; the bars not reached stay faintly visible so the scale reads at a glance.
+void DrawPriorityIcon(Gfx& g, float cx, float cy, int priority, float alpha, float lift = 0) {
+  const int level = priority == kHigh ? 3 : priority == kLow ? 1 : 2;
+  const uint32_t on = priority == kHigh ? HighCol : priority == kMedium ? TextPrimary : TextSecondary;
+  const float bw = 3.4f, gap = 1.8f, base = cy + 6.5f;
+  const float x0 = cx - (3 * bw + 2 * gap) / 2;
+  for (int i = 0; i < 3; ++i) {
+    const float h = 5.f + 3.5f * i, x = x0 + i * (bw + gap);
+    const bool lit = i < level;
+    g.FillRR(R(x, base - h, x + bw, base), 1.2f, lit ? on : TextSecondary,
+             alpha * (lit ? (priority == kMedium ? 0.8f : 1.f) : 0.26f + 0.12f * lift));
+  }
+}
+
 // done: drawn as completed. completing: 0..1 progress of the check filling in for a row just ticked.
 void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float clipBottom, bool done, float alpha,
              float completing = 1.f, bool interactive = true, bool current = false) {
@@ -638,7 +679,7 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
   const float cy = y + kRowH / 2;
   if (alpha < 0.999f) g.PushLayer(R(0, y - 2, W, y + kRowH + 2), alpha);
   const bool hov = Hovered(c, Act::Row, t.id) || Hovered(c, Act::Check, t.id) || Hovered(c, Act::RowMore, t.id) ||
-                   Hovered(c, Act::RowDue, t.id);
+                   Hovered(c, Act::RowDue, t.id) || Hovered(c, Act::RowPriority, t.id);
   const float hv = c.m.Fade(MKey("hov.row", t.id), hov, motion::Hover);
   // The current task: a soft cyan wash with a bar at its start; it moves smoothly when "now" changes.
   const float cur = c.m.Fade(MKey("row.cur", t.id), current && !done, motion::Fade);
@@ -665,12 +706,18 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
     g.FillCircle(30, cy, 10 * (0.55f + 0.45f * f), Cyan, 0.85f * f);
     IconCheck(g, 30, cy, 10.5f, OnAccent, f, 1.9f);
   } else {
-    // Priority shows on the check ring: gold and a little heavier for High, quieter for Low.
-    const bool high = t.priority == kHigh, low = t.priority == kLow;
-    const uint32_t ring = ch > 0.5f ? Cyan : high ? HighCol : (cur > 0.5f ? Cyan : low ? TextTertiary : TextSecondary);
-    g.StrokeCircle(30, cy, 10, ring, (high ? 1.f : 0.85f) + 0.15f * std::max(ch, cur), high ? 2.f : 1.6f);
+    const uint32_t ring = ch > 0.5f || cur > 0.5f ? Cyan : TextSecondary;
+    g.StrokeCircle(30, cy, 10, ring, 0.85f + 0.15f * std::max(ch, cur), 1.6f);
     if (ch > 0.01f) IconCheck(g, 30, cy, 9.5f, Cyan, 0.75f * ch, 1.6f);
   }
+  // The priority icon sits between the check and the title, on every open task.
+  const float pIconX = 58;
+  if (!done) {
+    const float ph = c.m.Fade(MKey("hov.pri", t.id), Hovered(c, Act::RowPriority, t.id), motion::Hover);
+    if (ph > 0.01f) g.FillRR(R(pIconX - 10, cy - 10, pIconX + 10, cy + 10), 5, White, 0.08f * ph);
+    DrawPriorityIcon(g, pIconX, cy, t.priority, 1.f, ph);
+  }
+  const float titleX = 76.f;  // the same for done rows, so a ticked title doesn't jump
 
   // Pointing at a row (or focusing it) brings in its "..." button; the chip and time make room for it.
   const bool showMore = interactive && !done && (hov || Focused(c, Act::Row, t.id));
@@ -703,14 +750,14 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
   const float titleRight = rightX;
   // A period task: a hairline under the title fills as its time passes.
   if (const float p = done ? -1.f : PeriodProgress(t, c.now); p >= 0) {
-    const float lx = 52, rx = W - 20, ly = y + kRowH - 6;
+    const float lx = titleX, rx = W - 20, ly = y + kRowH - 6;
     g.FillRR(R(lx, ly, rx, ly + 2), 1, White, 0.07f);
     if (p > 0.005f) g.FillRR(R(lx, ly, lx + (rx - lx) * p, ly + 2), 1, urgent ? UrgentCol : Cyan, urgent ? 0.8f : 0.55f);
   }
-  const D2D1_RECT_F tr = R(52, y, titleRight, y + kRowH);
+  const D2D1_RECT_F tr = R(titleX, y, titleRight, y + kRowH);
   const float bodyW = g.TextWidth(t.title, Font::Body);
   const float medW = cur > 0.01f ? g.TextWidth(t.title, Font::BodyMedium) : bodyW;
-  const float fullW = std::max(bodyW, medW), vis = titleRight - 52;
+  const float fullW = std::max(bodyW, medW), vis = titleRight - titleX;
   // Pointing at (or tabbing to) a row whose title runs long lets it glide into view; leaving lets it
   // settle back. Reduced motion keeps it still.
   float off = 0;
@@ -738,12 +785,12 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
     if (cur < 0.99f) GlideText(c, t.title, Font::Body, tr, TextPrimary, 1 - cur, bodyW, off);
     GlideText(c, t.title, Font::BodyMedium, tr, TextPrimary, cur, medW, off);
   } else {
-    const uint32_t tc = done ? TextTertiary : t.priority == kLow ? TextSecondary : TextPrimary;
+    const uint32_t tc = done ? TextTertiary : TextPrimary;
     GlideText(c, t.title, Font::Body, tr, tc, 1.f, bodyW, off);
   }
   if (done) {
-    const float tw = std::min(g.TextWidth(t.title, Font::Body), titleRight - 52) * SmoothStep(completing);
-    if (tw > 0.5f) g.Line(52, cy + 0.5f, 52 + tw, cy + 0.5f, TextTertiary, 0.8f, 1.f);
+    const float tw = std::min(g.TextWidth(t.title, Font::Body), titleRight - titleX) * SmoothStep(completing);
+    if (tw > 0.5f) g.Line(titleX, cy + 0.5f, titleX + tw, cy + 0.5f, TextTertiary, 0.8f, 1.f);
   }
   if (alpha < 0.999f) g.PopLayer();
 
@@ -751,11 +798,14 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
     const float top = std::max(y, clipTop), bot = std::min(y + kRowH, clipBottom);
     // The spoken name carries what the colours show.
     std::wstring name = t.title;
-    if (!done && t.priority != kMedium) name += t.priority == kHigh ? L", high priority" : L", low priority";
+    const std::wstring pri = t.priority == kHigh ? L"High" : t.priority == kLow ? L"Low" : L"Medium";
+    if (!done) name += L", " + pri + L" priority";
     if (urgent) name += L", urgent";
     if (!due.empty()) name += L", " + due;
     AddHit(c, R(row.left, top, row.right, bot), Act::Row, t.id, true, name);
     AddHit(c, R(14, top, 46, bot), Act::Check, t.id, false, (done ? L"Mark not done: " : L"Complete ") + t.title);
+    if (!done) AddHit(c, R(pIconX - 11, std::max(cy - 13, top), pIconX + 11, std::min(cy + 13, bot)), Act::RowPriority,
+                      t.id, false, L"Priority: " + pri);
     if (!due.empty() && chipR.bottom > top && chipR.top < bot)
       AddHit(c, R(chipR.left - 2, std::max(chipR.top - 4, top), chipR.right + 2, std::min(chipR.bottom + 4, bot)),
              Act::RowDue, t.id, false, L"Deadline: " + due);
@@ -808,7 +858,9 @@ void BuildList(ViewCtx& c, ListModel& L) {
     L.done.erase(std::remove_if(L.done.begin(), L.done.end(), [&](const Task* t) { return L.HeldSince(t->id) >= 0; }),
                  L.done.end());
   // Headers once more than one group is in view; Now / Next / Later always say why a row is where it is.
-  L.headers = L.groups.size() > 1 || (c.ui.groupBy == GroupBy::Priority && c.ui.tab != Tab::Upcoming && !L.groups.empty());
+  // Upcoming always names its dates, and priority groups always name themselves; lists only when there
+  // are several.
+  L.headers = !L.groups.empty() && (L.groups.size() > 1 || c.ui.groupBy == GroupBy::Priority || c.ui.tab == Tab::Upcoming);
   float y = 2;
   bool first = true;
   for (auto& gr : L.groups) {
@@ -844,7 +896,8 @@ void DrawViewMenu(ViewCtx& c, float W) {
   if (ma < 0.01f) return;
   const float itemH = 34;
   const float top = 40 - 6 * (1 - ma);
-  const D2D1_RECT_F mr = R(12, top, 12 + 200, top + 8 + 3 * itemH + 9 + 2 * itemH + 9 + itemH + 8);
+  const float tipsH = 46;  // the keyboard tips at the bottom
+  const D2D1_RECT_F mr = R(12, top, 12 + 236, top + 8 + 3 * itemH + 9 + 2 * itemH + 9 + itemH + 9 + tipsH);
   if (ui.menuOpen) AddHit(c, R(0, 0, W, 10000), Act::List, 0, false);  // a click elsewhere just closes it
   g.PushLayer(R(0, 0, W, mr.bottom + 20), ma);
   g.Shadow(mr, 12, 1.f);
@@ -857,6 +910,9 @@ void DrawViewMenu(ViewCtx& c, float W) {
     if (hov > 0.01f) g.FillRR(ir, 8, White, 0.06f * hov);
     if (static_cast<int>(ui.tab) == i) IconCheck(g, ir.left + 16, y + itemH / 2, 12, Cyan, 1.f, 1.8f);
     g.Text(kViewNames[i], Font::Body, R(ir.left + 34, y, ir.right - 8, y + itemH), TextPrimary);
+    static const wchar_t* keys[] = {L"Ctrl+1", L"Ctrl+2", L"Ctrl+3"};
+    g.Text(keys[i], Font::Small, R(ir.left + 34, y, ir.right - 10, y + itemH), TextTertiary, 1.f,
+           DWRITE_TEXT_ALIGNMENT_TRAILING);
     if (Focused(c, Act::Tab, i)) FocusRing(c, ir, 8);
     if (ui.menuOpen) AddHit(c, ir, Act::Tab, i, true, kViewNames[i]);
     y += itemH;
@@ -883,6 +939,22 @@ void DrawViewMenu(ViewCtx& c, float W) {
   g.Text(L"Keep list open", Font::Body, R(pr.left + 34, y, pr.right - 8, y + itemH), TextPrimary);
   if (Focused(c, Act::Pin)) FocusRing(c, pr, 8);
   if (ui.menuOpen) AddHit(c, pr, Act::Pin, 0, true, ui.pinned ? L"Unpin" : L"Pin open");
+  y += itemH;
+  // What the keys do on a task, so nobody has to find them by accident.
+  g.Line(mr.left + 14, y + 4.5f, mr.right - 14, y + 4.5f, White, 0.08f, 1.f);
+  y += 9;
+  // Each key in the secondary tone, what it does in the tertiary one.
+  auto tip = [&](float ty, std::initializer_list<std::pair<const wchar_t*, const wchar_t*>> items) {
+    float x = mr.left + 16;
+    for (auto& [key, what] : items) {
+      g.Text(key, Font::Small, R(x, ty, mr.right - 8, ty + 18), TextSecondary);
+      x += g.TextWidth(key, Font::Small) + 5;
+      g.Text(what, Font::Small, R(x, ty, mr.right - 8, ty + 18), TextTertiary);
+      x += g.TextWidth(what, Font::Small) + 16;
+    }
+  };
+  tip(y, {{L"1 2 3", L"priority"}, {L"Space", L"done"}});
+  tip(y + 18, {{L"Enter", L"details"}, {L"Del", L"delete"}});
   g.PopLayer();
 }
 
@@ -966,6 +1038,10 @@ void DrawPanel(ViewCtx& c, D2D1_SIZE_F size) {
       }
       g.FillCircle(25, hy + kHeaderH / 2 + 1, 3.5f, mark, ha);
       g.Text(gr.title, Font::SmallSemi, R(36, hy + 1, W - 20, hy + kHeaderH + 1), col, ha);
+      // How many are in the group, quietly after its name.
+      const float tw = g.TextWidth(gr.title, Font::SmallSemi);
+      g.Text(std::to_wstring(gr.items.size()), Font::Small, R(36 + tw + 7, hy + 1, W - 20, hy + kHeaderH + 1),
+             TextTertiary, ha);
       slot += kHeaderH;
     }
     first = false;

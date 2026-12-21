@@ -19,7 +19,8 @@ enum class Act {
   ViewMenu,  // "Today ⌄": opens the view menu
   GroupBy,   // view menu: group the list by priority (arg 0) or by list (arg 1)
   RowMore,   // a row's "..." button: the task menu (priority, deadline, urgency, list, edit, delete)
-  RowDue     // a row's deadline chip: the deadline choices
+  RowDue,    // a row's deadline chip: the deadline choices
+  RowPriority  // a row's priority icon: the priority choices
 };
 
 // Interactive region produced while drawing; input is routed through these.

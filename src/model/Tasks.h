@@ -98,6 +98,14 @@ struct ParsedCapture {
   bool Explicit() const { return explicitCategory || explicitTags; }
 };
 
+// Where the typed tags are in what's being typed, so the add field can show them as they'll be read.
+enum class TagKind { List, Priority, Urgent, Deadline };
+struct TagSpan {
+  size_t start = 0, length = 0;
+  TagKind kind = TagKind::List;
+};
+std::vector<TagSpan> FindTags(const Store& s, const std::wstring& text, int64_t today);
+
 // Reads a day from plain words, offline: today, tomorrow, weekday names (the next one, today included),
 // "next week" / "this week" (that week's Sunday), "end of month", "M/D" and "in N days". Case is ignored.
 bool ReadDayWords(const std::wstring& words, int64_t today, int64_t& day);
