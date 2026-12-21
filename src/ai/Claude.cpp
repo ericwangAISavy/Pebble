@@ -359,14 +359,104 @@ std::wstring QuoteArg(const std::wstring& a) {
   return q + L"\"";
 }
 
+namespace {
+
+std::wstring KnownFolder(REFKNOWNFOLDERID id) {
+  wchar_t* p = nullptr;
+  std::wstring out;
+  if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p))) out = p;
+  CoTaskMemFree(p);
+  return out;
+}
+
+bool IsFile(const std::wstring& p) {
+  const DWORD a = GetFileAttributesW(p.c_str());
+  return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// "2.1.353" -> {2, 1, 353}; anything else sorts first.
+std::vector<int> VersionKey(const std::wstring& name) {
+  std::vector<int> v;
+  int n = 0;
+  bool any = false;
+  for (wchar_t c : name) {
+    if (c >= L'0' && c <= L'9') n = n * 10 + (c - L'0'), any = true;
+    else if (c == L'.' && any) v.push_back(n), n = 0, any = false;
+    else return {};
+  }
+  if (any) v.push_back(n);
+  return v;
+}
+
+}  // namespace
+
+std::wstring NewestClaudeUnder(const std::wstring& root, int depth) {
+  if (depth == 0) {
+    const std::wstring p = root + L"\\claude.exe";
+    return IsFile(p) ? p : std::wstring();
+  }
+  struct Sub {
+    std::vector<int> key;
+    FILETIME written;
+    std::wstring path;
+  };
+  std::vector<Sub> subs;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileExW((root + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchLimitToDirectories, nullptr, 0);
+  if (h == INVALID_HANDLE_VALUE) return {};
+  do {
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;  // no links out of the folder
+    subs.push_back({VersionKey(fd.cFileName), fd.ftLastWriteTime, root + L"\\" + fd.cFileName});
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  // Newest first: the highest version number, then the most recently written.
+  std::sort(subs.begin(), subs.end(), [](const Sub& a, const Sub& b) {
+    if (a.key != b.key) return a.key > b.key;
+    return CompareFileTime(&a.written, &b.written) > 0;
+  });
+  for (const Sub& s : subs)
+    if (std::wstring p = NewestClaudeUnder(s.path, depth - 1); !p.empty()) return p;
+  return {};
+}
+
+bool IsClaudeAppCopy(const std::wstring& exe) {
+  std::wstring l = exe;
+  for (auto& c : l) c = static_cast<wchar_t>(towlower(c));
+  return l.find(L"\\claude-data\\") != std::wstring::npos || l.find(L"\\appdata\\roaming\\claude\\claude-code\\") != std::wstring::npos;
+}
+
 std::wstring FindClaude() {
   wchar_t buf[MAX_PATH];
   if (SearchPathW(nullptr, L"claude.exe", nullptr, MAX_PATH, buf, nullptr)) return buf;
-  wchar_t* home = nullptr;
-  std::wstring p;
-  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &home))) p = std::wstring(home) + L"\\.local\\bin\\claude.exe";
-  CoTaskMemFree(home);
-  if (!p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+  const std::wstring home = KnownFolder(FOLDERID_Profile);
+  if (!home.empty() && IsFile(home + L"\\.local\\bin\\claude.exe")) return home + L"\\.local\\bin\\claude.exe";
+  return FindClaudeAppCopy();
+}
+
+std::wstring FindClaudeAppCopy() {
+  // The Claude desktop app's own copy: Claude-Data\<app>\claude-code\<version>\<build>\claude.exe.
+  const std::wstring local = KnownFolder(FOLDERID_LocalAppData);
+  if (!local.empty()) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((local + L"\\Claude-Data\\*").c_str(), FindExInfoBasic, &fd,
+                                FindExSearchLimitToDirectories, nullptr, 0);
+    if (h != INVALID_HANDLE_VALUE) {
+      std::wstring best;
+      do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+        const std::wstring cc = local + L"\\Claude-Data\\" + fd.cFileName + L"\\claude-code";
+        if (std::wstring p = NewestClaudeUnder(cc, 2); !p.empty()) best = p;
+      } while (best.empty() && FindNextFileW(h, &fd));
+      FindClose(h);
+      if (!best.empty()) return best;
+    }
+  }
+  const std::wstring roaming = KnownFolder(FOLDERID_RoamingAppData);
+  if (!roaming.empty()) {
+    if (std::wstring p = NewestClaudeUnder(roaming + L"\\Claude\\claude-code", 1); !p.empty()) return p;
+    if (std::wstring p = NewestClaudeUnder(roaming + L"\\Claude\\claude-code", 2); !p.empty()) return p;
+  }
   return {};
 }
 

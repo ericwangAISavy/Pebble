@@ -1,4 +1,5 @@
 // Unit tests for model, layout and the edit buffer. Run: build\pebble_tests.exe
+#include <shlobj.h>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -403,6 +404,35 @@ static LocalTime At(int64_t day, int h, int m) {
 static std::string Envelope(const std::string& structured) {
   return "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"structured_output\":" +
          structured + "}";
+}
+
+// The Claude app's own copy of Claude Code: the newest version folder wins, by number.
+static void TestFindClaudeApp() {
+  wchar_t tmp[MAX_PATH];
+  GetTempPathW(MAX_PATH, tmp);
+  const std::wstring root = std::wstring(tmp) + L"pebble-claude-find-" + std::to_wstring(GetCurrentProcessId());
+  const std::wstring cc = root + L"\\Claude-Data\\claude_abc\\claude-code";
+  auto make = [&](const std::wstring& ver, const std::wstring& build) {
+    const std::wstring dir = cc + L"\\" + ver + L"\\" + build;
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    HANDLE f = CreateFileW((dir + L"\\claude.exe").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    return dir + L"\\claude.exe";
+  };
+  make(L"2.1.99", L"aaa");
+  const std::wstring newest = make(L"2.1.352", L"bbb");
+  make(L"2.1.9", L"ccc");
+  SHCreateDirectoryExW(nullptr, (cc + L"\\2.2.0\\empty").c_str(), nullptr);  // a version with no exe yet
+  CHECK(NewestClaudeUnder(cc, 2) == newest);
+  CHECK(NewestClaudeUnder(cc + L"\\nowhere", 2).empty());
+  CHECK(IsClaudeAppCopy(newest));
+  CHECK(!IsClaudeAppCopy(L"C:\\Users\\x\\.local\\bin\\claude.exe"));
+  SHFILEOPSTRUCTW op{};
+  std::wstring from = root + L'\0';
+  op.wFunc = FO_DELETE;
+  op.pFrom = from.c_str();
+  op.fFlags = FOF_NO_UI;
+  SHFileOperationW(&op);
 }
 
 static void TestClaudeParsing() {
@@ -1168,6 +1198,7 @@ int wmain(int argc, wchar_t** argv) {
   TestAudio();
   TestJsonAndDeepgram();
   TestClaudeParsing();
+  TestFindClaudeApp();
   TestClaudeProcess();
   TestUndoAndMigration();
   TestMotion();

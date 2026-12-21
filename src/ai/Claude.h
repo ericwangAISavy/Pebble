@@ -66,8 +66,18 @@ std::vector<NewTask> ToNewTasks(const std::vector<AiItem>& items, const Store& s
 // Windows command-line quoting for one argument (CommandLineToArgvW rules).
 std::wstring QuoteArg(const std::wstring& a);
 
-// Path of claude.exe (PATH, then %USERPROFILE%\.local\bin), or empty.
+// Path of claude.exe, or empty. Looks on PATH, then in %USERPROFILE%\.local\bin (Claude Code's own
+// installer), then inside the Claude desktop app, which carries its own Claude Code: the newest version
+// under %LOCALAPPDATA%\Claude-Data\<app>\claude-code\<version>\<build>\ (older apps used
+// %APPDATA%\Claude\claude-code\<version>\). Looked up for every note, so an app update that replaces
+// its copy is followed.
 std::wstring FindClaude();
+// Just the Claude desktop app's copy (the last place FindClaude looks), or empty.
+std::wstring FindClaudeAppCopy();
+// True when exe is the copy inside the Claude desktop app.
+bool IsClaudeAppCopy(const std::wstring& exe);
+// The newest claude.exe under root, looking depth folders down (version folders compared by number).
+std::wstring NewestClaudeUnder(const std::wstring& root, int depth);
 
 // True when every item plainly comes from the note: each title shares a word (or, for scripts written
 // without spaces, a character) with it. A result that doesn't is treated as invented and rejected, so

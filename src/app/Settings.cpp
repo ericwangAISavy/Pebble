@@ -105,7 +105,7 @@ void SettingsWindow::ShowAi() {
     status = L"Checking Claude Code\u2026";
   } else if (!claude_.installed) {
     status = L"Claude Code isn\u2019t installed";
-    detail = L"Install it, then choose Check again. Until then, notes are saved to Inbox as written.";
+    detail = L"Install the Claude app or Claude Code, then choose Check again. Until then, notes go to Inbox as written.";
   } else if (!claude_.signInKnown) {
     status = L"Claude Code didn\u2019t answer";
     detail = L"Pebble couldn\u2019t ask whether you\u2019re signed in. Try Check again.";
@@ -117,6 +117,7 @@ void SettingsWindow::ShowAi() {
   } else {
     status = L"Ready \u00b7 Claude Code " + claude_.version.substr(0, claude_.version.find(L' '));
     detail = L"Signed in";
+    if (IsClaudeAppCopy(claude_.exe)) detail += L" \u00b7 from the Claude app";
     if (!claude_.plan.empty()) detail += L" \u00b7 " + claude_.plan + L" plan";
     if (claude_.daysLeft >= 0 && claude_.daysLeft <= 7)
       detail += L" \u00b7 sign-in renews in " + std::to_wstring(claude_.daysLeft) + (claude_.daysLeft == 1 ? L" day" : L" days");

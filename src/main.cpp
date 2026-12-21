@@ -114,6 +114,7 @@ int RunCheckAi(const std::wstring& outDir) {
               L"\nsignInKnown=" + (st.signInKnown ? L"yes" : L"no") + L"\nsignedIn=" + (st.signedIn ? L"yes" : L"no") +
               L"\nplan=" + st.plan + L"\ndaysLeft=" + std::to_wstring(st.daysLeft) + L"\nproblem=" + st.problem + L"\n";
   }
+  report += L"[claude-app-copy]\nexe=" + FindClaudeAppCopy() + L"\n";
   WriteReport((outDir.empty() ? std::wstring(L".") : outDir) + L"\\ai-check.txt", report);
   return 0;
 }
