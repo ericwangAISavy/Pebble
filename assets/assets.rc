@@ -1,5 +1,40 @@
-// Engine logos for the edge orb, cut out of the design reference by tools\make-assets.ps1.
+// Pebble.exe's resources: its icon, version details, and the engine logos for the edge orb
+// (cut out of the design reference by tools\make-assets.ps1; the icon by tools\make-icon.ps1).
+#include <winver.h>
 #include "../src/ui/Assets.h"
+#include "../src/app/Version.h"
+
+1 ICON "pebble.ico"
+
 IDR_ENGINE_CLAUDE RCDATA "engine-claude.png"
 IDR_ENGINE_CODEX RCDATA "engine-codex.png"
 IDR_ENGINE_PEBBLE RCDATA "engine-pebble.png"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION PEBBLE_VERSION_NUMBERS
+PRODUCTVERSION PEBBLE_VERSION_NUMBERS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Pebble"
+      VALUE "FileDescription", "Pebble - a small always-on-top task companion"
+      VALUE "FileVersion", PEBBLE_VERSION_TEXT
+      VALUE "InternalName", "Pebble"
+      VALUE "OriginalFilename", "Pebble.exe"
+      VALUE "ProductName", "Pebble"
+      VALUE "ProductVersion", PEBBLE_VERSION_TEXT
+      VALUE "Comments", "Source: https://github.com/ericwangAISavy/Pebble"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
