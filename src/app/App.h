@@ -92,8 +92,9 @@ class App {
   void VoiceFail(const std::wstring& label, bool canRetry, bool needsKey = false);
   void OpenSettings(int page = -1);
   // The orb's identity follows the engine Pebble will actually use next. Sources, all event-driven:
-  // the last known value at start, one status check after start, each sort's outcome, and the
-  // AI sorting page's checks. Pebble sorts with Claude Code only, so it resolves to Claude or Pebble.
+  // the last known value at start, a status check after start (and again when the list is opened, if
+  // the last answer is over 10 minutes old: Claude Code may have been installed or signed in since),
+  // each sort's outcome, and the AI sorting page's checks. Pebble sorts with Claude Code only, so it resolves to Claude or Pebble.
   void SetIdentity(int identity);
   void CheckEngineSoon();
   // Self-update (Update.h): checks GitHub a minute after start and every 6 hours, stages a verified
@@ -191,6 +192,8 @@ class App {
   int aiId_ = 0;
   bool aiSignInNoted_ = false;
   bool engineChecked_ = false;
+  ULONGLONG engineCheckedAt_ = 0;  // when the engine was last known (a status check or a sort)
+  bool engineChecking_ = false;
   bool autoUpdate_ = true;
   bool updateChecking_ = false;
   std::wstring updateReady_;  // the version now in place, waiting for a restart

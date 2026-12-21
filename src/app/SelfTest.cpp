@@ -60,6 +60,20 @@ int SelfTest::RunShots() {
   Note(L"capsule: " + a_.ui_.capsuleTitle + L" | " + a_.ui_.capsuleTime);
   if (a_.opt_.fixture == FixtureKind::Priorities)
     Check(a_.ui_.capsuleTitle == L"Call James", "a call within the hour wins the capsule", a_.ui_.capsuleTitle);
+  if (a_.opt_.fixture == FixtureKind::Empty) {  // nothing for today: the capsule shows the engine's logo
+    for (int id : {0, 1}) {
+      a_.ui_.identity = id;
+      for (int i = 0; i < 10; ++i) {
+        a_.Render();
+        Pump(30);
+      }
+      Capture(id ? L"e2-capsule-claude" : L"e1-capsule-pebble");
+    }
+    Check(true, "empty capsule captured with both identities");
+    fprintf(log_, "\n%d passed, %d failed\n", passes_, fails_);
+    fclose(log_);
+    return fails_;
+  }
   a_.Expand();
   Pump(400);
   Capture(L"p2-today-priority");

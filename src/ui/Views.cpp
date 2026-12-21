@@ -593,16 +593,17 @@ void DrawRing(ViewCtx& c, const Geo& geo, float k, bool hit) {
     g.FillCircle(cx, cy, rr - 3.4f, col, dueA * (0.05f + 0.07f * breath));
     g.StrokeCircle(cx, cy, rr, col, dueA * (0.35f + 0.45f * breath), 1.4f);
   }
-  // The capsule with nothing for today shows Pebble's mark; the orb shows the engine's identity, which
-  // crossfades in 180 ms when the engine changes (the orb itself stays still).
+  // With nothing for today the capsule shows the engine's identity where the ring would be, like the
+  // orb does: Claude's logo once Pebble sorts with Claude Code, Pebble's mark until then. It crossfades
+  // in 180 ms when the engine changes.
+  const auto id = c.m.Swap(MKey("orb.identity"), c.ui.identity, 180.f);
   const float markA = none * (1 - k);
   if (markA > 0.01f) {
-    if (markA < 0.999f) g.PushLayer(R(cx - RingR, cy - RingR, cx + RingR, cy + RingR), markA);
-    DrawMark(g, cx, cy, 28.f);
-    if (markA < 0.999f) g.PopLayer();
+    const float box = kIdentityBox * 0.9f;
+    if (id.prev) DrawIdentity(g, static_cast<Identity>(*id.prev), cx, cy, box, markA * id.out());
+    DrawIdentity(g, static_cast<Identity>(c.ui.identity), cx, cy, box, markA * id.in());
   }
   if (k > 0.01f) {
-    const auto id = c.m.Swap(MKey("orb.identity"), c.ui.identity, 180.f);
     const float press = c.m.Fade(MKey("orb.press"), c.ui.orbShown && c.ui.pressAct == Act::Surface, 90.f);
     const float box = kIdentityBox * (1 - 0.05f * press);  // pressed, it gives a little
     const float a = k * (1 - 0.12f * press);

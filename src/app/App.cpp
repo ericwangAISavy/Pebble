@@ -561,6 +561,7 @@ void App::UpdateHook() {
 }
 
 void App::Expand() {
+  if (!opt_.selfTest) CheckEngineSoon();  // only asks when the last answer is old
   RaiseTopmost();
   ui_.mode = Mode::Panel;
   ui_.peek = false;
@@ -1061,6 +1062,7 @@ void App::VoiceFail(const std::wstring& label, bool canRetry, bool needsKey) {
 void App::SetIdentity(int identity) {
   identity = std::clamp(identity, 0, 2);
   engineChecked_ = true;
+  engineCheckedAt_ = GetTickCount64();
   if (ui_.identity == identity) return;
   ui_.identity = identity;
   SavePrefs();
@@ -1068,6 +1070,8 @@ void App::SetIdentity(int identity) {
 }
 
 void App::OnEngineStatus(const EngineStatus& claude) {
+  engineChecking_ = false;
+  engineCheckedAt_ = GetTickCount64();
   // Only a definite answer moves it: a CLI that didn't answer leaves the last known engine.
   if (!claude.installed) SetIdentity(static_cast<int>(Identity::Pebble));
   else if (claude.signInKnown) SetIdentity(static_cast<int>(claude.signedIn ? Identity::Claude : Identity::Pebble));
@@ -1075,7 +1079,9 @@ void App::OnEngineStatus(const EngineStatus& claude) {
 
 // Once, shortly after start: asks Claude Code's own status commands (nothing is sent to Claude).
 void App::CheckEngineSoon() {
-  if (!persistent_ || engineChecked_) return;
+  constexpr ULONGLONG kStale = 10 * 60 * 1000;
+  if (!persistent_ || engineChecking_ || (engineChecked_ && GetTickCount64() - engineCheckedAt_ < kStale)) return;
+  engineChecking_ = true;
   HWND target = hwnd_;
   std::thread([target] {
     auto* st = new EngineStatus(CheckEngine(Engine::Claude));
