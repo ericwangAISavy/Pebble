@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "../ai/Claude.h"
 #include "../voice/Deepgram.h"
 #include "Settings.h"
+#include "TaskEditor.h"
 #include "Update.h"
 #include "../voice/Recorder.h"
 
@@ -33,10 +35,12 @@ struct Options {
   std::wstring claudeExe;  // overrides the claude.exe lookup (also turns sorting on in fixture modes)
   std::wstring perfLog;
   std::wstring outDir;  // self-test captures and log
+  bool shots = false;   // --shots: only the screenshot run for a fixture (no input, no focus checks)
 };
 
 class App;
 int RunSelfTest(App& app);
+int RunShots(App& app);
 
 class App {
  public:
@@ -115,6 +119,16 @@ class App {
   void PumpAi();
   void OnAiMessage(WPARAM wp, LPARAM lp);
   void UndoLast();
+  // Hand edits. Each saves at once, marks the fields as set by you (the AI never changes them) and
+  // offers Undo in the capsule. Returns false (and says so) when the change couldn't be saved.
+  bool EditTask(int id, int fields, const std::function<void(Task&)>& change, const std::wstring& label);
+  void DeleteTask(int id);
+  // The task menu: priority, deadline, urgency, list, edit and delete. deadlineOnly: just the deadline
+  // choices (from the row's deadline chip). at: screen point; when null, under the task's row.
+  void ShowTaskMenu(int id, bool deadlineOnly, const POINT* at);
+  void OpenEditor(int id);
+  bool RowScreenPoint(int id, Act act, POINT& pt) const;
+  UINT TrackMenu(HMENU m, POINT pt);
   void ShowFlash(const std::wstring& text, bool error, bool undo, UINT ms);
   void ShowSorting();
   bool SetTaskDone(int id, bool done);
@@ -159,6 +173,9 @@ class App {
   std::vector<int16_t> audio_;           // last recording, held in memory only for Retry
   int sttId_ = 0;                        // drops late or cancelled results
   SettingsWindow settings_;
+  TaskEditor editor_;
+  int lastRowClick_ = 0;           // a second click on the same row soon after opens its details
+  ULONGLONG lastRowClickAt_ = 0;
   struct QueuedCapture {
     int64_t id = 0;
     std::wstring text;
@@ -174,6 +191,12 @@ class App {
   bool updateChecking_ = false;
   std::wstring updateReady_;  // the version now in place, waiting for a restart
   bool aiSetupFlash_ = false;  // the message on show is a setup problem: clicking it opens AI settings
+  // The last hand edit, for Undo: the tasks as they were (deleted: put back).
+  struct EditUndo {
+    bool armed = false;
+    bool deleted = false;
+    std::vector<Task> before;
+  } editUndo_;
   int64_t undoCapture_ = 0;              // last capture that added tasks (tray menu and the flash's Undo)
 
   Anchor anchor_;

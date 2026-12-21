@@ -1,4 +1,5 @@
 // Unit tests for model, layout and the edit buffer. Run: build\pebble_tests.exe
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -477,6 +478,132 @@ static void TestClaudeParsing() {
   CHECK(ReadClaudeOutput(R"({"type":"result","is_error":false,"result":"```json\n{\"items\":[{\"title\":\"A\",\"category\":\"Work\",\"sure\":true,\"date\":null,\"time\":null}]}\n```"})",
                          now).items.size() == 1);
 
+  // Milestone 4. The new acceptance sentence: "Finish the board deck by Friday, it's critical, and buy coffee
+  // whenever" -> the deck is Work, High, due Friday (not planned for Friday); coffee is Shopping, Low, undated.
+  {
+    const std::wstring note = L"Finish the board deck by Friday, it's critical, and buy coffee whenever";
+    AiResult r = ReadClaudeOutput(Envelope(
+        R"({"items":[{"title":"Finish the board deck","category":"Work","sure":true,"date":null,"time":null,)"
+        R"("priority":"high","urgent":false,"start":null,"due":"2026-12-25","due_time":null},)"
+        R"({"title":"Buy coffee","category":"Shopping","sure":true,"date":null,"time":null,)"
+        R"("priority":"low","urgent":false,"start":null,"due":null,"due_time":null}]})"), now);
+    KeepStated(r.items, note);
+    CHECK(r.error == AiError::None && r.items.size() == 2 && Grounded(r.items, note));
+    const std::vector<NewTask> n = ToNewTasks(r.items, s);
+    CHECK(n.size() == 2);
+    if (n.size() == 2) {
+      CHECK(n[0].category == s.MatchCategory(L"Work") && n[0].priority == kHigh && n[0].hasDue &&
+            n[0].dueDay == today + 6 && !n[0].hasDay && n[0].urgency == kUrgencyAuto);
+      CHECK(n[0].aiSet == (kSetCategory | kSetPriority | kSetDue) && n[0].setBy == 0);
+      CHECK(n[1].category == shopping && n[1].priority == kLow && !n[1].hasDue && !n[1].hasDay);
+    }
+  }
+  // Validation: unknown priority means Medium; a bad, too-far or backwards period is dropped piece by piece.
+  {
+    AiResult r = ReadClaudeOutput(Envelope(
+        R"({"items":[{"title":"A","category":"Work","sure":true,"date":null,"time":null,)"
+        R"("priority":"extreme","urgent":true,"start":"2026-12-30","due":"2026-12-22","due_time":"17:00"},)"
+        R"({"title":"B","category":"Work","sure":true,"date":null,"time":null,)"
+        R"("priority":"low","urgent":false,"start":null,"due":"2029-01-01","due_time":"17:00"},)"
+        R"({"title":"C","category":"Work","sure":true,"date":null,"time":null,)"
+        R"("priority":"medium","urgent":false,"start":"2026-12-21","due":"2026-12-31","due_time":"25:00"}]})"), now);
+    CHECK(r.items.size() == 3);
+    if (r.items.size() == 3) {
+      CHECK(r.items[0].priority == kMedium && r.items[0].urgent && r.items[0].hasDue && !r.items[0].hasStart &&
+            r.items[0].hasDueTime && r.items[0].dueMinute == 17 * 60);
+      CHECK(!r.items[1].hasDue && !r.items[1].hasDueTime);  // more than two years out
+      CHECK(r.items[2].hasStart && r.items[2].startDay == today + 2 && r.items[2].hasDue && !r.items[2].hasDueTime);
+    }
+    // Only what the note says survives: no date words -> no dates; no urgency words -> not urgent.
+    std::vector<AiItem> made = r.items;
+    KeepStated(made, L"A B C");
+    CHECK(!made[0].hasDue && !made[0].urgent && !made[2].hasStart && !made[2].hasDue);
+    made = r.items;
+    KeepStated(made, L"A by friday, urgent");
+    CHECK(made[0].hasDue && made[0].urgent);
+    made = r.items;
+    KeepStated(made, L"\u6587\u4ef6 A");  // Chinese: the word lists don't apply
+    CHECK(made[0].hasDue && made[0].urgent);
+  }
+
+  // Typed tags work offline and skip the AI. Today is Saturday 2026-12-19.
+  {
+    ParsedCapture p = ParseCapture(s, L"#shop Review PR !high ^fri", today);
+    CHECK(p.explicitCategory && p.explicitTags && p.category == shopping && p.title == L"Review PR" &&
+          p.priority == kHigh && p.hasDue && p.dueDay == today + 6);
+    p = ParseCapture(s, L"Call the bank !! !urgent ^tomorrow", today);
+    CHECK(!p.explicitCategory && p.Explicit() && p.title == L"Call the bank" && p.priority == kHigh && p.urgent &&
+          p.dueDay == today + 1);
+    p = ParseCapture(s, L"Taxes ^\"end of month\" !low", today);
+    CHECK(p.title == L"Taxes" && p.priority == kLow && p.dueDay == DaysFromCivil(2026, 12, 31));
+    p = ParseCapture(s, L"Say hi! to ^nobody and wow!", today);  // not tags: kept as typed
+    CHECK(!p.Explicit() && p.title == L"Say hi! to ^nobody and wow!");
+    p = ParseCapture(s, L"!high", today);  // only a tag: kept as written
+    CHECK(p.title == L"!high" && !p.Explicit());
+    const NewTask t = TypedTask(ParseCapture(s, L"Review PR !high ^fri", today), today);
+    CHECK(!t.hasDay && t.hasDue && t.priority == kHigh && t.setBy == (kSetPriority | kSetDue) && t.aiSet == 0);
+  }
+  // The offline date reader.
+  {
+    int64_t d = 0;
+    CHECK(ReadDayWords(L"today", today, d) && d == today);
+    CHECK(ReadDayWords(L"Tomorrow", today, d) && d == today + 1);
+    CHECK(ReadDayWords(L"sat", today, d) && d == today);       // today counts
+    CHECK(ReadDayWords(L"next sat", today, d) && d == today + 7);
+    CHECK(ReadDayWords(L"monday", today, d) && d == today + 2);
+    CHECK(ReadDayWords(L"thurs", today, d) && d == today + 5);
+    CHECK(ReadDayWords(L"this week", today, d) && d == today + 1);   // Sunday
+    CHECK(ReadDayWords(L"next week", today, d) && d == today + 8);
+    CHECK(ReadDayWords(L"in 3 days", today, d) && d == today + 3);
+    CHECK(ReadDayWords(L"2w", today, d) && d == today + 14);
+    CHECK(ReadDayWords(L"12/31", today, d) && d == DaysFromCivil(2026, 12, 31));
+    CHECK(ReadDayWords(L"1/5", today, d) && d == DaysFromCivil(2027, 1, 5));  // past this year: next year
+    CHECK(ReadDayWords(L"3/1/27", today, d) && d == DaysFromCivil(2027, 3, 1));
+    CHECK(!ReadDayWords(L"2/30", today, d) && !ReadDayWords(L"someday", today, d) && !ReadDayWords(L"t", today, d));
+    CHECK(!ReadDayWords(L"13/1", today, d) && !ReadDayWords(L"", today, d));
+    CHECK(ReadDayWords(L"Dec 31", today, d) && d == DaysFromCivil(2026, 12, 31));
+    CHECK(ReadDayWords(L"Fri Dec 25", today, d) && d == DaysFromCivil(2026, 12, 25));
+    CHECK(ReadDayWords(L"january 5 2028", today, d) && d == DaysFromCivil(2028, 1, 5));
+    CHECK(ReadDayWords(L"feb 3", today, d) && d == DaysFromCivil(2027, 2, 3));  // past: next year
+    CHECK(!ReadDayWords(L"feb 30", today, d) && !ReadDayWords(L"smarch 3", today, d));
+    // A day with a time.
+    bool hasTime = false;
+    int minute = 0;
+    CHECK(ReadWhen(L"fri 5pm", today, d, hasTime, minute) && d == today + 6 && hasTime && minute == 17 * 60);
+    CHECK(ReadWhen(L"tomorrow at 9:30 am", today, d, hasTime, minute) && d == today + 1 && minute == 9 * 60 + 30);
+    CHECK(ReadWhen(L"Dec 31 17:00", today, d, hasTime, minute) && d == DaysFromCivil(2026, 12, 31) && minute == 17 * 60);
+    CHECK(ReadWhen(L"5 pm", today, d, hasTime, minute) && d == today && minute == 17 * 60);
+    CHECK(ReadWhen(L"noon", today, d, hasTime, minute) && minute == 12 * 60);
+    CHECK(ReadWhen(L"next week", today, d, hasTime, minute) && !hasTime && d == today + 8);
+    CHECK(!ReadWhen(L"fri 25pm", today, d, hasTime, minute) && !ReadWhen(L"whenever", today, d, hasTime, minute));
+    CHECK(!ReadWhen(L"fri 5", today, d, hasTime, minute));  // a bare number isn't a time
+    // What the details window writes, it reads back.
+    const std::wstring w = WhenText(today + 6, true, 17 * 60);
+    CHECK(ReadWhen(w, today, d, hasTime, minute) && d == today + 6 && hasTime && minute == 17 * 60);
+    CHECK(ReadWhen(WhenText(today + 40, false, 0), today, d, hasTime, minute) && d == today + 40 && !hasTime);
+  }
+  // Deadline words and urgency reasons as the list and the details window show them.
+  {
+    const LocalTime at = At(today, 14, 0);
+    Task t;
+    t.hasDue = true, t.dueDay = today, t.hasDueTime = true, t.dueMinute = 17 * 60, t.createdDay = today - 3;
+    CHECK(DeadlineLabel(t, at).rfind(L"Due ", 0) == 0 && UrgencyReason(t, at) == L"Urgent: due today");
+    t.dueMinute = 13 * 60;
+    CHECK(DeadlineLabel(t, at).rfind(L"Overdue since", 0) == 0 && UrgencyReason(t, at) == L"Urgent: past its deadline");
+    t.hasDueTime = false, t.dueDay = today - 2;
+    CHECK(DeadlineLabel(t, at) == L"Overdue 2 days");
+    t.dueDay = today + 1;
+    CHECK(DeadlineLabel(t, at) == L"Due tomorrow");
+    t.dueDay = today + 3, t.createdDay = today - 20;
+    CHECK(DeadlineLabel(t, at) == L"3 days left" && UrgencyReason(t, at) == L"Urgent: 3 days left");
+    t.createdDay = today;  // a 3-day period: urgent only from the day before
+    CHECK(DeadlineLabel(t, at).rfind(L"Due ", 0) == 0 && UrgencyReason(t, at).rfind(L"Becomes urgent", 0) == 0);
+    t.urgency = kNotUrgent;
+    CHECK(UrgencyReason(t, at) == L"Marked not urgent");
+    Task none;
+    CHECK(DeadlineLabel(none, at).empty() && UrgencyReason(none, at) == L"No deadline, so never urgent on its own");
+  }
+
   // Command-line quoting round-trips through the Windows parser.
   const std::wstring tricky[] = {L"", L"plain", L"two words", L"say \"hi\"", L"end\\", L"a\\\\\"b", L"{\"k\":[1, 2]}"};
   std::wstring line = L"x.exe";
@@ -584,13 +711,20 @@ static void TestUndoAndMigration() {
   {
     sqlite3* raw = nullptr;
     CHECK(sqlite3_open16(path.c_str(), &raw) == SQLITE_OK);
-    CHECK(sqlite3_exec(raw, "DROP TABLE prefs; ALTER TABLE captures DROP COLUMN undone_utc; PRAGMA user_version = 1;",
+    CHECK(sqlite3_exec(raw, "DROP TABLE prefs; ALTER TABLE captures DROP COLUMN undone_utc; "
+                       "ALTER TABLE tasks DROP COLUMN due_minute; ALTER TABLE tasks DROP COLUMN due_day; "
+                       "ALTER TABLE tasks DROP COLUMN start_day; ALTER TABLE tasks DROP COLUMN priority; "
+                       "ALTER TABLE tasks DROP COLUMN urgency; ALTER TABLE tasks DROP COLUMN set_by; "
+                       "ALTER TABLE tasks DROP COLUMN ai_set; PRAGMA user_version = 1;",
                        nullptr, nullptr, nullptr) == SQLITE_OK);
     sqlite3_close(raw);
     Db db;
     CHECK(db.Open(path) && !db.Created());
     Store s;
     CHECK(db.Load(s) && s.tasks.size() == 1 && s.tasks[0].title == L"Keep me");
+    // Old tasks become Medium, Auto urgency, no deadline (version 4), so nothing about them changes.
+    CHECK(s.tasks[0].priority == kMedium && s.tasks[0].urgency == kUrgencyAuto && !s.tasks[0].hasDue &&
+          s.tasks[0].setBy == 0 && s.tasks[0].hasDay && s.tasks[0].day == today);
     const int64_t cap = db.SaveCapture(L"x", CaptureSource::Typed);
     std::vector<Task> made;
     std::vector<int> removed;
@@ -849,6 +983,161 @@ void TestUpdate() {
   RemoveDirectoryW(dir.c_str());
 }
 
+// Milestone 4: deadlines, periods, priority and urgency (docs/DESIGN-priorities-deadlines.md).
+static Task Due(int64_t createdDay, int64_t dueDay, int priority = kMedium) {
+  Task t;
+  t.createdDay = createdDay;
+  t.hasDue = true;
+  t.dueDay = dueDay;
+  t.priority = priority;
+  return t;
+}
+
+static void TestPriorities() {
+  LocalTime now{20000, 10 * 3600, 0};  // day 20000, 10:00
+  const int64_t d = now.day;
+  // Auto urgency: due today or past is urgent; otherwise a quarter of the period, 1..3 days.
+  CHECK(IsUrgent(Due(d, d), now));                // due today
+  CHECK(IsUrgent(Due(d - 5, d - 1), now));        // past
+  CHECK(IsPastDue(Due(d - 5, d - 1), now));
+  CHECK(!IsUrgent(Due(d, d + 2), now));           // two days from now, short period: urgent from the eve
+  CHECK(IsUrgent(Due(d - 1, d + 1), now));        // tomorrow, period 2 days -> lead 1 -> urgent today
+  CHECK(UrgentFromDay(Due(d, d + 14)) == d + 11);  // two weeks -> 3 days before (cap)
+  CHECK(UrgentFromDay(Due(d, d + 8)) == d + 6);    // 8 days -> a quarter = 2 days before
+  CHECK(UrgentFromDay(Due(d, d + 1)) == d);        // tomorrow -> urgent from today
+  CHECK(UrgentFromDay(Due(d, d + 60)) == d + 57);  // never more than 3 days ahead
+  Task none;
+  CHECK(!IsUrgent(none, now) && UrgentFromDay(none) == 0);  // no deadline: never urgent by itself
+  Task manual = Due(d, d + 30);
+  manual.urgency = kUrgent;
+  CHECK(IsUrgent(manual, now));
+  manual.urgency = kNotUrgent;
+  manual.dueDay = d;
+  CHECK(!IsUrgent(manual, now));                  // "not urgent" by hand sticks even when due today
+  Task timed = Due(d, d);
+  timed.hasDueTime = true;
+  timed.dueMinute = 9 * 60;                       // 9:00 today, now 10:00
+  CHECK(IsPastDue(timed, now) && Rank(timed, now) == 1);
+  timed.dueMinute = 17 * 60;
+  CHECK(!IsPastDue(timed, now) && Rank(timed, now) == 3);  // due 5 PM today, Medium -> urgent+medium
+  Task done = Due(d - 3, d - 1);
+  done.done = true;
+  CHECK(!IsPastDue(done, now) && !IsUrgent(done, now));
+
+  // Rank: 1 Overdue, 2 Urgent+High, 3 Urgent+Medium, 4 High, 5 Urgent+Low, 6 Medium, 7 Low.
+  CHECK(Rank(Due(d - 2, d - 1, kLow), now) == 1);
+  CHECK(Rank(Due(d, d, kHigh), now) == 2);
+  CHECK(Rank(Due(d, d, kMedium), now) == 3);
+  CHECK(Rank(Due(d, d + 30, kHigh), now) == 4);
+  CHECK(Rank(Due(d, d, kLow), now) == 5);
+  Task plain;
+  CHECK(Rank(plain, now) == 6);
+  plain.priority = kHigh;
+  CHECK(Rank(plain, now) == 4);  // important without a deadline still beats urgent-but-low
+  plain.priority = kLow;
+  CHECK(Rank(plain, now) == 7);
+
+  // Ties: whatever comes up first (deadline or plan), then manual order.
+  Task a = Due(d, d + 20), b = Due(d, d + 10);
+  a.order = 1, b.order = 2;
+  CHECK(RankBefore(b, a, now) && !RankBefore(a, b, now));
+  Task p1, p2;
+  p1.hasDay = p2.hasDay = true;
+  p1.day = p2.day = d;
+  p1.hasTime = true, p1.minute = 15 * 60;
+  p1.order = 9, p2.order = 1;
+  CHECK(RankBefore(p1, p2, now));  // a time today beats no time
+  p1.hasTime = false;
+  CHECK(RankBefore(p2, p1, now));  // equal: manual order
+
+  // The period hairline: progress from start to deadline.
+  Task period = Due(d - 2, d + 2);
+  CHECK(std::abs(PeriodProgress(period, now) - (2 * 1440 + 600) / float(4 * 1440 + 1439)) < 0.001f);
+  CHECK(PeriodProgress(Due(d, d), now) < 0);       // due today: the chip says it, no line
+  CHECK(PeriodProgress(Due(d - 9, d - 1), now) < 0);  // overdue: no line
+  CHECK(PeriodProgress(Due(d, d + 1), now) < 0);      // too short a period to show
+  CHECK(PeriodProgress(none, now) < 0);
+  period.hasStart = true;
+  period.startDay = d - 6;
+  CHECK(PeriodStartDay(period) == d - 6);
+
+  // Today: planned, due, urgent or inside an explicit period. Upcoming uses the plan, else the deadline.
+  Store s;
+  const int work = s.AddCategory(L"Work", 0);
+  Task& overdue = s.Add(L"Pay bill", work);
+  overdue.hasDue = true, overdue.dueDay = d - 1, overdue.createdDay = d - 9;
+  Task& deck = s.Add(L"Board deck", work);
+  deck.hasDue = true, deck.dueDay = d + 6, deck.createdDay = d, deck.priority = kHigh;  // urgent from d+5
+  Task& passport = s.Add(L"Renew passport", work);
+  passport.hasDue = true, passport.dueDay = d + 2, passport.createdDay = d - 10;  // lead 3 -> urgent
+  Task& coffee = s.Add(L"Buy coffee", work);
+  coffee.priority = kLow;
+  Task& call = s.Add(L"Call James", work);
+  call.hasDay = true, call.day = d, call.hasTime = true, call.minute = 15 * 60;
+  Task& trip = s.Add(L"Plan trip", work);
+  trip.hasStart = true, trip.startDay = d - 1, trip.hasDue = true, trip.dueDay = d + 20, trip.createdDay = d - 1;
+  CHECK(IsTodayScope(overdue, now) && IsTodayScope(passport, now) && IsTodayScope(call, now));
+  CHECK(IsTodayScope(trip, now));  // inside its period
+  CHECK(!IsTodayScope(deck, now) && !IsTodayScope(coffee, now));
+  auto today = BuildGroups(s, now, Tab::Today, 0, GroupBy::Priority);
+  CHECK(today.size() == 2 && today[0].title == L"Now" && today[0].items.size() == 2 &&
+        today[0].items[0]->title == L"Pay bill" && today[0].items[1]->title == L"Renew passport");
+  CHECK(today.size() == 2 && today[1].title == L"Later" && today[1].items.size() == 2 &&
+        today[1].items[0]->title == L"Call James");  // Medium, planned 3 PM, beats the trip with no plan
+  auto up = BuildGroups(s, now, Tab::Upcoming, 0);
+  CHECK(up.size() == 1 && up[0].items.size() == 1 && up[0].items[0]->title == L"Board deck");  // by deadline day
+  auto all = BuildGroups(s, now, Tab::All, 0, GroupBy::Priority);
+  CHECK(all.size() == 3 && all[1].title == L"Next" && all[1].items[0]->title == L"Board deck" &&
+        all[2].items.back()->title == L"Buy coffee");
+  auto byList = BuildGroups(s, now, Tab::All, 0, GroupBy::List);
+  CHECK(byList.size() == 1 && byList[0].items[0]->title == L"Pay bill" && byList[0].items.back()->title == L"Buy coffee");
+  // The ring counts what's planned or due by today, not every day of a long period.
+  const Progress pr = DailyProgress(s, now);
+  CHECK(pr.total == 2 && pr.done == 0);  // the bill and the call
+
+  // Saving a hand edit keeps every field; invalid edits are refused.
+  const std::wstring path = TempDbPath(L"prio");
+  RemoveDb(path);
+  {
+    Db db;
+    CHECK(db.Open(path) && db.SeedDefaults());
+    const int64_t cap = db.SaveCapture(L"Finish the board deck by Friday, it's critical", CaptureSource::Typed);
+    NewTask n;
+    n.title = L"Finish the board deck";
+    n.category = 1;
+    n.hasDue = true, n.dueDay = d + 4, n.priority = kHigh, n.aiSet = kSetDue | kSetPriority;
+    std::vector<Task> made;
+    CHECK(db.ApplyCapture(cap, {n}, &made) && made.size() == 1 && made[0].priority == kHigh && made[0].hasDue);
+    Store st;
+    CHECK(db.Load(st) && st.tasks.size() == 1);
+    Task t = st.tasks.empty() ? Task{} : st.tasks[0];
+    CHECK(t.priority == kHigh && t.hasDue && t.dueDay == d + 4 && !t.hasDueTime && t.aiSet == (kSetDue | kSetPriority));
+    CHECK(t.createdDay > 0);
+    t.priority = kLow, t.urgency = kUrgent, t.hasDueTime = true, t.dueMinute = 17 * 60, t.hasStart = true,
+    t.startDay = d, t.setBy = kSetPriority | kSetUrgency, t.aiSet = kSetDue;
+    CHECK(db.UpdateTask(t));
+    Store again;
+    CHECK(db.Load(again) && again.tasks.size() == 1);
+    const Task& u = again.tasks.empty() ? t : again.tasks[0];
+    CHECK(u.priority == kLow && u.urgency == kUrgent && u.hasDueTime && u.dueMinute == 17 * 60 && u.hasStart &&
+          u.startDay == d && u.setBy == (kSetPriority | kSetUrgency) && u.aiSet == kSetDue);
+    Task bad = u;
+    bad.startDay = d + 10;  // start after the deadline
+    CHECK(!db.UpdateTask(bad));
+    bad = u;
+    bad.priority = 4;
+    CHECK(!db.UpdateTask(bad));
+    bad = u;
+    bad.hasDue = false;  // a deadline time without a day
+    CHECK(!db.UpdateTask(bad));
+    NewTask badNew = n;
+    badNew.hasStart = true, badNew.startDay = d + 9;
+    const int64_t cap2 = db.SaveCapture(L"x", CaptureSource::Typed);
+    CHECK(!db.ApplyCapture(cap2, {badNew}, &made));
+  }
+  RemoveDb(path);
+}
+
 int wmain(int argc, wchar_t** argv) {
   for (int i = 1; i < argc; ++i)
     if (!wcscmp(argv[i], L"-p")) return FakeClaude(argc, argv);
@@ -868,6 +1157,7 @@ int wmain(int argc, wchar_t** argv) {
   TestAmbient();
   TestAiSetup();
   TestUpdate();
+  TestPriorities();
   std::printf("%d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

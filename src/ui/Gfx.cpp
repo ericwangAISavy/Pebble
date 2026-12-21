@@ -76,6 +76,12 @@ void Gfx::Begin(ID2D1RenderTarget* rt) {
   rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 }
 
+void Gfx::ReleaseImages() {
+  bitmaps_.clear();
+  sources_.clear();
+  wic_.Reset();
+}
+
 IWICBitmapSource* Gfx::Source(int resource) {
   auto it = sources_.find(resource);
   if (it != sources_.end()) return it->second.Get();

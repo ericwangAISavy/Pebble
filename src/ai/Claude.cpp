@@ -135,6 +135,28 @@ bool ReadItems(const Json& root, const LocalTime& now, AiResult& r) {
         it.sure = false;
       }
     }
+    // Priority and urgency: anything unexpected means "not stated".
+    if (const Json* pr = j.Get(L"priority"); pr && pr->IsString()) {
+      if (_wcsicmp(pr->s.c_str(), L"high") == 0) it.priority = 3;
+      else if (_wcsicmp(pr->s.c_str(), L"low") == 0) it.priority = 1;
+    }
+    if (const Json* ur = j.Get(L"urgent"); ur && ur->type == Json::Type::Bool) it.urgent = ur->b;
+    // The deadline period: real dates, from yesterday to two years ahead, start no later than due.
+    const auto readDay = [&](const wchar_t* key, bool& has, int64_t& day) {
+      const Json* v = j.Get(key);
+      if (!v || !v->IsString() || v->s.empty()) return;
+      int64_t d;
+      if (ParseDate(v->s, d) && d >= now.day - 1 && d <= now.day + 731) has = true, day = d;
+    };
+    readDay(L"due", it.hasDue, it.dueDay);
+    readDay(L"start", it.hasStart, it.startDay);
+    if (it.hasDue) {
+      if (const Json* dt = j.Get(L"due_time"); dt && dt->IsString() && !dt->s.empty()) {
+        int m;
+        if (ParseTime(dt->s, m)) it.hasDueTime = true, it.dueMinute = m;
+      }
+    }
+    if (it.hasStart && (!it.hasDue || it.startDay > it.dueDay || it.startDay < now.day - 1)) it.hasStart = false;
     r.items.push_back(std::move(it));
   }
   return !r.items.empty();
@@ -204,9 +226,12 @@ std::string JsonQuote(const std::wstring& s) {
 
 std::string AiSchema() {
   return R"({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":20,)"
-         R"("items":{"type":"object","additionalProperties":false,"required":["title","category","sure","date","time"],)"
+         R"("items":{"type":"object","additionalProperties":false,)"
+         R"("required":["title","category","sure","date","time","priority","urgent","start","due","due_time"],)"
          R"("properties":{"title":{"type":"string"},"category":{"type":"string"},"sure":{"type":"boolean"},)"
-         R"("date":{"type":["string","null"]},"time":{"type":["string","null"]}}}}}})";
+         R"("date":{"type":["string","null"]},"time":{"type":["string","null"]},)"
+         R"("priority":{"type":"string","enum":["high","medium","low"]},"urgent":{"type":"boolean"},)"
+         R"("start":{"type":["string","null"]},"due":{"type":["string","null"]},"due_time":{"type":["string","null"]}}}}}})";
 }
 
 std::string AiSystemPrompt() {
@@ -222,6 +247,18 @@ std::string AiSystemPrompt() {
          "resolve words like tomorrow or Friday from \"today\"; otherwise null. A day said for one item does not "
          "apply to the others. "
          "time: HH:MM, 24-hour local, only when said for that item; otherwise null. "
+         "date and time are when the user plans to do it (\"call James tomorrow at 3\"). "
+         "due: YYYY-MM-DD, the deadline, only for words like by, due, before, until, no later than or deadline "
+         "(\"send the report by Friday\" has due Friday and date null); otherwise null. \"this week\" or \"next week\" "
+         "as a deadline means that week's Sunday; \"end of the month\" means its last day. "
+         "due_time: HH:MM when the deadline has a time; otherwise null. "
+         "start: YYYY-MM-DD only when the note says when a period begins (\"from Monday\", \"starting next week\"); "
+         "otherwise null. "
+         "priority: \"high\" only when the note says it matters (important, critical, top priority, must not miss); "
+         "\"low\" only when it says it doesn't (whenever, no rush, someday, low priority, if there's time); "
+         "otherwise \"medium\". "
+         "urgent: true only when the note says it is urgent (urgent, ASAP, right away, immediately, emergency); "
+         "a deadline alone is not urgent; otherwise false. "
          "Never invent items. If nothing in the note is a task, return one item holding the note, category Inbox, sure false.";
 }
 
@@ -281,6 +318,18 @@ std::vector<NewTask> ToNewTasks(const std::vector<AiItem>& items, const Store& s
     t.day = it.day;
     t.hasTime = it.hasTime && it.hasDay;
     t.minute = it.minute;
+    t.priority = it.priority;
+    t.urgency = it.urgent ? kUrgent : kUrgencyAuto;
+    t.hasDue = it.hasDue;
+    t.dueDay = it.dueDay;
+    t.hasDueTime = it.hasDue && it.hasDueTime;
+    t.dueMinute = it.dueMinute;
+    t.hasStart = it.hasStart && it.hasDue && it.startDay <= it.dueDay;
+    t.startDay = it.startDay;
+    // What the AI filled in, so the editor can show it as a guess until you change it.
+    t.aiSet = (t.category != kInboxId ? kSetCategory : 0) | (t.priority != kMedium ? kSetPriority : 0) |
+              (it.urgent ? kSetUrgency : 0) | (t.hasDue ? kSetDue : 0) | (t.hasStart ? kSetStart : 0) |
+              (t.hasDay ? kSetWhen : 0);
     out.push_back(std::move(t));
   }
   return out;
@@ -470,6 +519,7 @@ AiResult ParseJob::Run(const std::wstring& note, const std::vector<std::wstring>
   if (timedOut) return done(Fail(AiError::Timeout, L"no answer in time"));
   if (tooBig) return done(Fail(AiError::BadOutput, L"output too large"));
   AiResult r = ReadClaudeOutput(out, now);
+  if (r.error == AiError::None) KeepStated(r.items, note);
   if (r.error == AiError::None && !Grounded(r.items, note)) {
     r.error = AiError::BadOutput;  // looks invented: keep the capture as written instead
     r.detail = L"result doesn't match the note";
@@ -512,6 +562,41 @@ bool SharesWord(const std::vector<std::wstring>& a, const std::vector<std::wstri
   return false;
 }
 }  // namespace
+
+namespace {
+bool HasWord(const std::wstring& lowerNote, const wchar_t* const* words) {
+  for (const wchar_t* const* w = words; *w; ++w) {
+    const std::wstring word = *w;
+    for (size_t at = lowerNote.find(word); at != std::wstring::npos; at = lowerNote.find(word, at + 1)) {
+      const bool startOk = at == 0 || !iswalpha(lowerNote[at - 1]);
+      if (startOk) return true;  // a prefix is enough: "fri" matches "friday", "tomorrow's"
+    }
+  }
+  return false;
+}
+}  // namespace
+
+void KeepStated(std::vector<AiItem>& items, const std::wstring& note) {
+  for (wchar_t c : note)
+    if (c >= 0x2E80) return;  // scripts the word lists don't cover: trust the schema rules
+  std::wstring n = note;
+  for (auto& c : n) c = static_cast<wchar_t>(towlower(c));
+  static const wchar_t* const dateWords[] = {
+      L"today", L"tonight", L"tomorrow", L"tmr", L"yesterday", L"mon", L"tue", L"wed", L"thu", L"fri", L"sat",
+      L"sun", L"week", L"month", L"year", L"jan", L"feb", L"mar", L"apr", L"may", L"jun", L"jul", L"aug", L"sep",
+      L"oct", L"nov", L"dec", L"day", L"noon", L"midnight", L"morning", L"afternoon", L"evening", L"night",
+      L"eod", L"eow", L"eom", L"asap", L"later", L"soon", L"next", L"am", L"pm", L"o'clock", L"hour", L"minute",
+      L"0", L"1", L"2", L"3", L"4", L"5", L"6", L"7", L"8", L"9", L"one", L"two", L"three", L"four", L"five",
+      L"six", L"seven", L"eight", L"nine", L"ten", L"eleven", L"twelve", nullptr};
+  static const wchar_t* const urgentWords[] = {L"urgent", L"asap", L"a.s.a.p", L"right away", L"right now",
+                                               L"immediately", L"emergency", L"straight away", L"at once",
+                                               L"top priority", L"critical", nullptr};
+  const bool dates = HasWord(n, dateWords), urgent = HasWord(n, urgentWords);
+  for (AiItem& it : items) {
+    if (!dates) it.hasDay = it.hasTime = it.hasDue = it.hasDueTime = it.hasStart = false;
+    if (!urgent) it.urgent = false;
+  }
+}
 
 bool Grounded(const std::vector<AiItem>& items, const std::wstring& note) {
   const auto noteWords = Words(note);

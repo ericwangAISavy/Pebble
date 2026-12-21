@@ -27,6 +27,15 @@ struct AiItem {
   int64_t day = 0;
   bool hasTime = false;
   int minute = 0;
+  // Milestone 4: priority, urgency and a deadline period, only as the note states them.
+  int priority = 2;  // Priority
+  bool urgent = false;
+  bool hasStart = false;
+  int64_t startDay = 0;
+  bool hasDue = false;
+  int64_t dueDay = 0;
+  bool hasDueTime = false;
+  int dueMinute = 0;
 };
 
 struct AiResult {
@@ -64,6 +73,10 @@ std::wstring FindClaude();
 // without spaces, a character) with it. A result that doesn't is treated as invented and rejected, so
 // the capture stays in Inbox as written.
 bool Grounded(const std::vector<AiItem>& items, const std::wstring& note);
+// Keeps only what the note actually says: dates and times are dropped when the note has no date or
+// time words, and "urgent" is dropped unless the note asks for it. Notes in scripts these word lists
+// don't cover (Chinese, Japanese and the like) are left as Claude read them.
+void KeepStated(std::vector<AiItem>& items, const std::wstring& note);
 
 // ---- Setup status (for Settings). Runs only the CLIs' own status commands: no prompt is sent, nothing
 // is spent, and Pebble never reads their credentials.

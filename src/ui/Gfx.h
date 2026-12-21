@@ -34,6 +34,9 @@ class Gfx {
  public:
   bool Init();
   void Begin(ID2D1RenderTarget* rt);
+  // Lets go of the decoded images and the imaging factory. Call before COM shuts down: releasing them
+  // afterwards calls into a library that is already gone.
+  void ReleaseImages();
 
   ID2D1Factory1* Factory() const { return factory_.Get(); }
   IDWriteFactory* DWrite() const { return dwrite_.Get(); }

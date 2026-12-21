@@ -10,6 +10,7 @@ bool ParseFixture(const std::wstring& n, FixtureKind& out) {
   else if (n == L"long") out = FixtureKind::LongTitles;
   else if (n == L"many") out = FixtureKind::Many;
   else if (n == L"edge") out = FixtureKind::Edge;
+  else if (n == L"priorities") out = FixtureKind::Priorities;
   else return false;
   return true;
 }
@@ -48,6 +49,37 @@ void LoadFixture(Store& s, FixtureKind kind, int64_t today) {
   s.Clear();
   const Cats c = AddCategories(s);
   if (kind == FixtureKind::Empty) return;
+
+  // Deadlines, periods, priority and urgency at the preview moment (Fri Dec 18, 2:45 PM).
+  if (kind == FixtureKind::Priorities) {
+    auto due = [&](const wchar_t* title, int cat, int64_t dueDay, int64_t created, int priority) -> Task& {
+      Task& t = s.Add(title, cat);
+      t.hasDue = true;
+      t.dueDay = dueDay;
+      t.createdDay = created;
+      t.priority = priority;
+      return t;
+    };
+    due(L"Pay electricity bill", c.personal, today - 1, today - 12, kMedium);
+    Task& report = due(L"Send the Q3 report", c.work, today, today - 3, kHigh);
+    report.hasDueTime = true;
+    report.dueMinute = 17 * 60;
+    report.aiSet = kSetDue | kSetPriority | kSetCategory;
+    due(L"Renew passport", c.personal, today + 2, today - 10, kMedium);
+    Task& deck = due(L"Finish the board deck", c.work, today + 6, today - 2, kHigh);
+    deck.hasStart = true;
+    deck.startDay = today - 2;
+    deck.aiSet = kSetDue | kSetPriority | kSetCategory;
+    Today(s, L"Call James", c.personal, today, 15 * 60);
+    Today(s, L"Review prototype", c.work, today);
+    Task& coffee = Today(s, L"Buy coffee", c.shopping, today);
+    coffee.priority = kLow;
+    coffee.aiSet = kSetPriority | kSetCategory;
+    due(L"Plan the team offsite", c.work, today + 28, today, kMedium);
+    Task& tax = s.Add(L"Sort out tax documents", c.personal);
+    tax.priority = kHigh;
+    return;
+  }
 
   if (kind == FixtureKind::LongTitles) {
     Today(s, L"Review the prototype build against the reference captures and file every visual gap", c.work, today);

@@ -25,11 +25,24 @@ struct NewTask {
   int64_t day = 0;
   bool hasTime = false;
   int minute = 0;
+  bool hasStart = false;
+  int64_t startDay = 0;
+  bool hasDue = false;
+  int64_t dueDay = 0;
+  bool hasDueTime = false;
+  int dueMinute = 0;
+  int priority = 2;  // Priority
+  int urgency = 0;   // Urgency
+  int setBy = 0;     // SetBy bits set by you (explicit tags count as yours)
+  int aiSet = 0;     // SetBy bits the AI filled in
 };
+
+// A typed capture ("#work Review PR !high ^fri") as a row: what you typed counts as set by you.
+NewTask TypedTask(const ParsedCapture& p, int64_t today);
 
 class Db {
  public:
-  static constexpr int kSchemaVersion = 3;
+  static constexpr int kSchemaVersion = 4;
 
   Db() = default;
   Db(const Db&) = delete;
@@ -62,6 +75,11 @@ class Db {
   std::vector<PendingCapture> Pending();
 
   bool SetDone(int taskId, bool done, int64_t today);
+  // Saves a hand edit: title, list, plan, period, deadline, priority, urgency and who set them.
+  bool UpdateTask(const Task& t);
+  // Deletes one task. RestoreTask puts it back exactly (same id, place and fields) for Undo.
+  bool DeleteTask(int taskId);
+  bool RestoreTask(const Task& t);
 
   // Preferences (key/value, kept with the tasks so one file holds everything).
   std::wstring GetPref(const char* key, const std::wstring& fallback = L"");

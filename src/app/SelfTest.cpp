@@ -4,6 +4,7 @@
 
 #include "../voice/Audio.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -21,6 +22,7 @@ class SelfTest {
  public:
   explicit SelfTest(App& a) : a_(a) {}
   int Run();
+  int RunShots();
 
  private:
   void Pump(int ms);
@@ -45,6 +47,100 @@ class SelfTest {
 };
 
 int RunSelfTest(App& app) { return SelfTest(app).Run(); }
+int RunShots(App& app) { return SelfTest(app).RunShots(); }
+
+// Screenshots of the list for a fixture, driven directly (no clicks), so moving the mouse can't spoil it.
+int SelfTest::RunShots() {
+  CreateDirectoryW(a_.opt_.outDir.c_str(), nullptr);
+  const std::wstring logPath = a_.opt_.outDir + L"\\shots.log";
+  if (_wfopen_s(&log_, logPath.c_str(), L"w") != 0 || !log_) return 99;
+  Pump(300);
+  a_.Render();
+  Capture(L"p1-capsule");
+  Note(L"capsule: " + a_.ui_.capsuleTitle + L" | " + a_.ui_.capsuleTime);
+  if (a_.opt_.fixture == FixtureKind::Priorities)
+    Check(a_.ui_.capsuleTitle == L"Call James", "a call within the hour wins the capsule", a_.ui_.capsuleTitle);
+  a_.Expand();
+  Pump(400);
+  Capture(L"p2-today-priority");
+  a_.ui_.tab = Tab::All;
+  a_.Render();
+  Capture(L"p3-all-priority");
+  a_.ui_.groupBy = GroupBy::List;
+  a_.Render();
+  Capture(L"p4-all-list");
+  a_.ui_.tab = Tab::Upcoming;
+  a_.Render();
+  Capture(L"p5-upcoming");
+  a_.ui_.tab = Tab::Today;
+  a_.ui_.groupBy = GroupBy::Priority;
+  a_.ui_.menuOpen = true;
+  a_.Render();
+  Capture(L"p6-view-menu");
+  a_.ui_.menuOpen = false;
+  a_.Render();
+  for (auto& h : a_.hits_)
+    if (h.act == Act::Row) Note(L"row: " + h.label);
+  if (a_.opt_.fixture != FixtureKind::Priorities) {
+    fclose(log_);
+    return 0;
+  }
+  // Pointing at a row brings in its "..." button.
+  const int deck = TaskId(L"Finish the board deck");
+  a_.ui_.hoverAct = Act::Row;
+  a_.ui_.hoverArg = deck;
+  for (int i = 0; i < 12; ++i) {
+    a_.Render();
+    Pump(30);
+  }
+  Capture(L"p7-row-hover", nullptr, 200);
+  Check(Find(Act::RowMore, deck) != nullptr, "pointing at a row brings in its task menu button");
+  Check(Find(Act::RowDue, deck) != nullptr, "the deadline chip opens the deadline choices");
+  a_.ui_.hoverAct = Act::None;
+  // Task details beside the list.
+  a_.OpenEditor(deck);
+  Pump(400);
+  RECT er{};
+  GetWindowRect(a_.editor_.hwnd(), &er);
+  RECT both{std::min(er.left, (LONG)a_.visual_.l) - 20, std::min(er.top, (LONG)a_.visual_.t) - 20,
+            std::max(er.right, (LONG)a_.visual_.r) + 20, std::max(er.bottom, (LONG)a_.visual_.b) + 20};
+  Capture(L"p8-details", &both, 200);
+  Check(a_.editor_.hwnd() && IsWindowVisible(a_.editor_.hwnd()), "task details open beside the list");
+  Check(a_.editor_.DueHint() == L"6 days left", "details: the deadline hint says the time left", a_.editor_.DueHint());
+  Check(a_.editor_.UrgencyText() == L"Becomes urgent Tuesday", "details: says when it becomes urgent",
+        a_.editor_.UrgencyText());
+  // Typing a deadline: it reads as you type and saves when you move on.
+  SetFocus(a_.editor_.dueEdit());
+  SetWindowTextW(a_.editor_.dueEdit(), L"mon 5pm");
+  Pump(100);
+  Check(a_.editor_.DueHint() == L"Monday, Dec 21, 5:00 PM", "details: a typed deadline reads back as you type",
+        a_.editor_.DueHint());
+  SetFocus(a_.editor_.titleEdit());
+  Pump(150);
+  const Task* t = a_.store_.Find(deck);
+  Check(t && t->hasDue && t->dueDay == a_.clock_->Now().day + 3 && t->hasDueTime && t->dueMinute == 17 * 60,
+        "details: the deadline saves when you move on");
+  Check(t && (t->setBy & kSetDue) && !(t->aiSet & kSetDue), "details: a deadline you set is yours, not the AI's");
+  // Low priority from the segments, then Undo.
+  SendMessageW(a_.editor_.segment(0, 2), BM_CLICK, 0, 0);
+  Pump(200);
+  Capture(L"p9-details-low", &both, 200);
+  Check(t && t->priority == kLow && a_.ui_.flashUndo, "details: Low saves at once and offers Undo", a_.ui_.flash);
+  a_.UndoLast();
+  Pump(150);
+  t = a_.store_.Find(deck);
+  Check(t && t->priority == kHigh, "Undo puts the priority back");
+  a_.editor_.Close();
+  // Delete, then Undo brings the same task back.
+  a_.DeleteTask(deck);
+  Check(!a_.store_.Find(deck) && a_.ui_.flashUndo, "Delete removes the task and offers Undo");
+  a_.UndoLast();
+  t = a_.store_.Find(deck);
+  Check(t && t->title == L"Finish the board deck" && t->priority == kHigh, "Undo restores a deleted task as it was");
+  fprintf(log_, "\n%d passed, %d failed\n", passes_, fails_);
+  fclose(log_);
+  return fails_;
+}
 
 void SelfTest::Pump(int ms) {
   const ULONGLONG end = GetTickCount64() + ms;

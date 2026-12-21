@@ -39,6 +39,8 @@ constexpr uint32_t AccentFill = 0xBBACFF;    // voice and confirm buttons
 constexpr uint32_t AccentDeep = 0x8C7AF2;
 constexpr uint32_t OnAccent = 0x1A1826;
 constexpr uint32_t Overdue = 0xE9A08F;
+constexpr uint32_t UrgentCol = 0xF2A867;     // urgent: the row's bar and its deadline chip
+constexpr uint32_t HighCol = 0xF1C46B;       // High priority: the check ring
 constexpr uint32_t Success = 0x8ADDBD;
 constexpr uint32_t Simulated = 0xE6C07A;
 

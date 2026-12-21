@@ -286,10 +286,13 @@ struct Info {
 
 // The task Pebble treats as "now": the next timed task today, else the first open one. The capsule
 // shows it and the list marks it, so both always agree.
-const Task* CurrentTask(ViewCtx& c) {
-  if (const Task* up = UpNext(c.store, c.now)) return up;
-  auto groups = BuildGroups(c.store, c.now, Tab::Today, 0);
-  return groups.empty() ? nullptr : groups.front().items.front();
+const Task* CurrentTask(ViewCtx& c) { return CapsuleTask(c.store, c.now); }
+
+// The deadline chip's colour: coral when overdue, warm once urgent, quiet otherwise.
+uint32_t DeadlineColor(const Task& t, const LocalTime& now) {
+  if (IsPastDue(t, now)) return Overdue;
+  if (IsUrgent(t, now)) return UrgentCol;
+  return TextSecondary;
 }
 
 Info BuildInfo(ViewCtx& c) {
@@ -300,25 +303,26 @@ Info BuildInfo(ViewCtx& c) {
     l.title = c.ui.flash;
     l.icon = c.ui.flashError ? 2 : c.ui.flashBusy ? 3 : 1;
     l.undo = c.ui.flashUndo;
-  } else if (const Task* up = UpNext(c.store, c.now)) {
-    const int mins = MinutesUntil(*up, c.now);
-    l.title = up->title;
-    k.relative = RelativeLabel(mins, false);
-    l.sub = FormatClock(up->minute) + L" \u00B7 " + k.relative;
-    l.subColor = IsOverdue(*up, c.now) ? Overdue : Cyan;
-    l.clock = true;
-  } else {
-    auto groups = BuildGroups(c.store, c.now, Tab::Today, 0);
-    if (!groups.empty()) {
-      const Task* t = groups.front().items.front();
-      l.title = t->title;
+  } else if (const Task* t = CurrentTask(c)) {
+    l.title = t->title;
+    const bool timedToday = t->hasDay && t->hasTime && t->day == c.now.day && MinutesUntil(*t, c.now) > 0;
+    if (timedToday) {
+      k.relative = RelativeLabel(MinutesUntil(*t, c.now), false);
+      l.sub = FormatClock(t->minute) + L" \u00B7 " + k.relative;
+      l.subColor = Cyan;
+      l.clock = true;
+    } else if (t->hasDue) {  // "Due 5:00 PM", "Overdue 1 day": the deadline is what matters here
+      l.sub = DeadlineLabel(*t, c.now);
+      l.subColor = DeadlineColor(*t, c.now);
+      l.clock = true;
+    } else {
       const Category* cat = c.store.CategoryById(t->category);
       l.sub = cat ? cat->name : L"";
       l.subColor = TextSecondary;
-    } else {
-      l.title = k.prog.total > 0 ? L"All done for today" : L"All clear";
-      l.titleColor = TextSecondary;
     }
+  } else {
+    l.title = k.prog.total > 0 ? L"All done for today" : L"All clear";
+    l.titleColor = TextSecondary;
   }
   const float titleW = c.g.TextWidth(l.title, Font::Title) + (l.icon ? 22 : 0);
   const float subW = l.undo ? c.g.TextWidth(L"Undo", Font::SmallSemi) + 22
@@ -485,10 +489,18 @@ void DrawCaptureField(ViewCtx& c, const Geo& geo, bool interactive) {
 // shrinks onto the orb around Pebble's mark.
 // Whether a timed task is due now: from 5 minutes before its time (+1) until 30 minutes after (-1,
 // overdue). 0 when nothing is due.
+// A timed deadline today glows from an hour before it.
 int DueNow(ViewCtx& c) {
   int state = 0;
+  const int64_t nowAt = NowAt(c.now);
   for (auto& t : c.store.tasks) {
-    if (t.done || !t.hasDay || !t.hasTime || t.day != c.now.day) continue;
+    if (t.done) continue;
+    if (t.hasDue && t.hasDueTime && t.dueDay == c.now.day) {
+      const int64_t m = DueAt(t) - nowAt;
+      if (m >= 0 && m <= 60) return 1;
+      if (m < 0 && m >= -30) state = -1;
+    }
+    if (!t.hasDay || !t.hasTime || t.day != c.now.day) continue;
     const int m = MinutesUntil(t, c.now);
     if (m <= 5 && m >= 0) return 1;
     if (m < 0 && m >= -30) state = -1;
@@ -625,14 +637,22 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
   const D2D1_RECT_F row = R(8, y + 1, W - 8, y + kRowH - 1);
   const float cy = y + kRowH / 2;
   if (alpha < 0.999f) g.PushLayer(R(0, y - 2, W, y + kRowH + 2), alpha);
-  const bool hov = Hovered(c, Act::Row, t.id) || Hovered(c, Act::Check, t.id);
+  const bool hov = Hovered(c, Act::Row, t.id) || Hovered(c, Act::Check, t.id) || Hovered(c, Act::RowMore, t.id) ||
+                   Hovered(c, Act::RowDue, t.id);
   const float hv = c.m.Fade(MKey("hov.row", t.id), hov, motion::Hover);
   // The current task: a soft cyan wash with a bar at its start; it moves smoothly when "now" changes.
   const float cur = c.m.Fade(MKey("row.cur", t.id), current && !done, motion::Fade);
   if (cur > 0.01f) {
     g.FillRR(row, 9, Cyan, 0.10f * cur);
     g.StrokeRR(row, 9, Cyan, 0.22f * cur, 1.f);
-    g.FillRR(R(row.left + 3, cy - 9, row.left + 6, cy + 9), 1.5f, Cyan, cur);
+  }
+  // The bar at the row's start: warm when urgent (coral once overdue), cyan for the current task.
+  const bool urgent = !done && IsUrgent(t, c.now);
+  const float ug = c.m.Fade(MKey("row.urg", t.id), urgent, motion::Fade);
+  const float barA = std::max(cur, ug);
+  if (barA > 0.01f) {
+    const uint32_t barCol = ug > 0.01f ? (IsPastDue(t, c.now) ? Overdue : UrgentCol) : Cyan;
+    g.FillRR(R(row.left + 3, cy - 9, row.left + 6, cy + 9), 1.5f, barCol, barA);
   }
   if (hv > 0.01f) g.FillRR(row, 9, White, 0.045f * hv);
   if (Focused(c, Act::Row, t.id)) FocusRing(c, row, 9);
@@ -645,19 +665,48 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
     g.FillCircle(30, cy, 10 * (0.55f + 0.45f * f), Cyan, 0.85f * f);
     IconCheck(g, 30, cy, 10.5f, OnAccent, f, 1.9f);
   } else {
-    g.StrokeCircle(30, cy, 10, ch > 0.5f || cur > 0.5f ? Cyan : TextSecondary, 0.85f + 0.15f * std::max(ch, cur), 1.6f);
+    // Priority shows on the check ring: gold and a little heavier for High, quieter for Low.
+    const bool high = t.priority == kHigh, low = t.priority == kLow;
+    const uint32_t ring = ch > 0.5f ? Cyan : high ? HighCol : (cur > 0.5f ? Cyan : low ? TextTertiary : TextSecondary);
+    g.StrokeCircle(30, cy, 10, ring, (high ? 1.f : 0.85f) + 0.15f * std::max(ch, cur), high ? 2.f : 1.6f);
     if (ch > 0.01f) IconCheck(g, 30, cy, 9.5f, Cyan, 0.75f * ch, 1.6f);
   }
 
+  // Pointing at a row (or focusing it) brings in its "..." button; the chip and time make room for it.
+  const bool showMore = interactive && !done && (hov || Focused(c, Act::Row, t.id));
+  const float more = c.m.Fade(MKey("row.more", t.id), showMore, motion::Hover);
+  // Right side: the deadline chip, then the planned time before it.
+  float rightX = W - 20 - 30 * SmoothStep(more);
+  D2D1_RECT_F chipR{};
+  const std::wstring due = done ? L"" : DeadlineLabel(t, c.now);
+  if (!due.empty()) {
+    const uint32_t col = DeadlineColor(t, c.now);
+    const float w = g.TextWidth(due, Font::Tiny) + 14;
+    const D2D1_RECT_F cr = R(rightX - w, cy - 10, rightX, cy + 10);
+    chipR = cr;
+    const float chov = c.m.Fade(MKey("hov.chip", t.id), Hovered(c, Act::RowDue, t.id), motion::Hover);
+    g.FillRR(cr, 10, col, (col == TextSecondary ? 0.10f : 0.16f) + 0.08f * chov);
+    g.Text(due, Font::Tiny, cr, col == TextSecondary ? TextSecondary : col, 1.f, DWRITE_TEXT_ALIGNMENT_CENTER);
+    rightX -= w + 8;
+  }
   const std::wstring time = done ? L"" : RowTimeLabel(t, c.now, c.ui.tab);
   float timeW = 0;
   if (!time.empty()) {
     timeW = g.TextWidth(time, Font::Small);
     const bool overdue = IsOverdue(t, c.now);
     const uint32_t col = overdue ? Overdue : (t.day == c.now.day ? Cyan : TextTertiary);
-    g.Text(time, Font::Small, R(W - 20 - timeW - 1, y, W - 20, y + kRowH), col, 1.f, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    g.Text(time, Font::Small, R(rightX - timeW - 1, y, rightX, y + kRowH), col, 1.f, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    rightX -= timeW + 12;
+  } else if (!due.empty()) {
+    rightX -= 4;
   }
-  const float titleRight = W - 20 - (timeW > 0 ? timeW + 12 : 0);
+  const float titleRight = rightX;
+  // A period task: a hairline under the title fills as its time passes.
+  if (const float p = done ? -1.f : PeriodProgress(t, c.now); p >= 0) {
+    const float lx = 52, rx = W - 20, ly = y + kRowH - 6;
+    g.FillRR(R(lx, ly, rx, ly + 2), 1, White, 0.07f);
+    if (p > 0.005f) g.FillRR(R(lx, ly, lx + (rx - lx) * p, ly + 2), 1, urgent ? UrgentCol : Cyan, urgent ? 0.8f : 0.55f);
+  }
   const D2D1_RECT_F tr = R(52, y, titleRight, y + kRowH);
   const float bodyW = g.TextWidth(t.title, Font::Body);
   const float medW = cur > 0.01f ? g.TextWidth(t.title, Font::BodyMedium) : bodyW;
@@ -689,7 +738,8 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
     if (cur < 0.99f) GlideText(c, t.title, Font::Body, tr, TextPrimary, 1 - cur, bodyW, off);
     GlideText(c, t.title, Font::BodyMedium, tr, TextPrimary, cur, medW, off);
   } else {
-    GlideText(c, t.title, Font::Body, tr, done ? TextTertiary : TextPrimary, 1.f, bodyW, off);
+    const uint32_t tc = done ? TextTertiary : t.priority == kLow ? TextSecondary : TextPrimary;
+    GlideText(c, t.title, Font::Body, tr, tc, 1.f, bodyW, off);
   }
   if (done) {
     const float tw = std::min(g.TextWidth(t.title, Font::Body), titleRight - 52) * SmoothStep(completing);
@@ -699,8 +749,23 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
 
   if (interactive && y + kRowH > clipTop && y < clipBottom) {
     const float top = std::max(y, clipTop), bot = std::min(y + kRowH, clipBottom);
-    AddHit(c, R(row.left, top, row.right, bot), Act::Row, t.id, true, t.title);
+    // The spoken name carries what the colours show.
+    std::wstring name = t.title;
+    if (!done && t.priority != kMedium) name += t.priority == kHigh ? L", high priority" : L", low priority";
+    if (urgent) name += L", urgent";
+    if (!due.empty()) name += L", " + due;
+    AddHit(c, R(row.left, top, row.right, bot), Act::Row, t.id, true, name);
     AddHit(c, R(14, top, 46, bot), Act::Check, t.id, false, (done ? L"Mark not done: " : L"Complete ") + t.title);
+    if (!due.empty() && chipR.bottom > top && chipR.top < bot)
+      AddHit(c, R(chipR.left - 2, std::max(chipR.top - 4, top), chipR.right + 2, std::min(chipR.bottom + 4, bot)),
+             Act::RowDue, t.id, false, L"Deadline: " + due);
+    if (more > 0.5f) AddHit(c, R(W - 46, top, W - 12, bot), Act::RowMore, t.id, false, L"More for " + t.title);
+  }
+  if (more > 0.01f && interactive) {
+    const float bx = W - 30;
+    const float mh = c.m.Fade(MKey("hov.more", t.id), Hovered(c, Act::RowMore, t.id), motion::Hover);
+    if (mh > 0.01f) g.FillCircle(bx, cy, 13, White, 0.08f * mh * more);
+    for (int i = -1; i <= 1; ++i) g.FillCircle(bx + i * 5.f, cy, 1.6f, TextSecondary, more);
   }
 }
 
@@ -737,12 +802,13 @@ void BuildList(ViewCtx& c, ListModel& L) {
     src = &L.held;
     L.useHeld = true;
   }
-  L.groups = BuildGroups(*src, c.now, c.ui.tab, 0);
+  L.groups = BuildGroups(*src, c.now, c.ui.tab, 0, c.ui.groupBy);
   L.done = Completed(c.store, c.now, c.ui.tab);
   if (!L.holding.empty())
     L.done.erase(std::remove_if(L.done.begin(), L.done.end(), [&](const Task* t) { return L.HeldSince(t->id) >= 0; }),
                  L.done.end());
-  L.headers = L.groups.size() > 1;
+  // Headers once more than one group is in view; Now / Next / Later always say why a row is where it is.
+  L.headers = L.groups.size() > 1 || (c.ui.groupBy == GroupBy::Priority && c.ui.tab != Tab::Upcoming && !L.groups.empty());
   float y = 2;
   bool first = true;
   for (auto& gr : L.groups) {
@@ -778,7 +844,7 @@ void DrawViewMenu(ViewCtx& c, float W) {
   if (ma < 0.01f) return;
   const float itemH = 34;
   const float top = 40 - 6 * (1 - ma);
-  const D2D1_RECT_F mr = R(12, top, 12 + 190, top + 8 + 3 * itemH + 9 + itemH + 8);
+  const D2D1_RECT_F mr = R(12, top, 12 + 200, top + 8 + 3 * itemH + 9 + 2 * itemH + 9 + itemH + 8);
   if (ui.menuOpen) AddHit(c, R(0, 0, W, 10000), Act::List, 0, false);  // a click elsewhere just closes it
   g.PushLayer(R(0, 0, W, mr.bottom + 20), ma);
   g.Shadow(mr, 12, 1.f);
@@ -793,6 +859,19 @@ void DrawViewMenu(ViewCtx& c, float W) {
     g.Text(kViewNames[i], Font::Body, R(ir.left + 34, y, ir.right - 8, y + itemH), TextPrimary);
     if (Focused(c, Act::Tab, i)) FocusRing(c, ir, 8);
     if (ui.menuOpen) AddHit(c, ir, Act::Tab, i, true, kViewNames[i]);
+    y += itemH;
+  }
+  g.Line(mr.left + 14, y + 4.5f, mr.right - 14, y + 4.5f, White, 0.08f, 1.f);
+  y += 9;
+  static const wchar_t* groupNames[] = {L"Group by priority", L"Group by list"};
+  for (int i = 0; i < 2; ++i) {
+    const D2D1_RECT_F ir = R(mr.left + 6, y, mr.right - 6, y + itemH);
+    const float hov = c.m.Fade(MKey("hov.group", i), Hovered(c, Act::GroupBy, i), motion::Hover);
+    if (hov > 0.01f) g.FillRR(ir, 8, White, 0.06f * hov);
+    if (static_cast<int>(ui.groupBy) == i) IconCheck(g, ir.left + 16, y + itemH / 2, 12, Cyan, 1.f, 1.8f);
+    g.Text(groupNames[i], Font::Body, R(ir.left + 34, y, ir.right - 8, y + itemH), TextPrimary);
+    if (Focused(c, Act::GroupBy, i)) FocusRing(c, ir, 8);
+    if (ui.menuOpen) AddHit(c, ir, Act::GroupBy, i, true, groupNames[i]);
     y += itemH;
   }
   g.Line(mr.left + 14, y + 4.5f, mr.right - 14, y + 4.5f, White, 0.08f, 1.f);
@@ -879,8 +958,13 @@ void DrawPanel(ViewCtx& c, D2D1_SIZE_F size) {
       if (!first) slot += kGroupGap;
       const float ha = c.m.Fade(MKey("hdr.a", tabBits ^ gid), true, motion::Fade, fresh);
       const float hy = base + place(MKey("hdr.y", tabBits ^ gid), slot);
-      const uint32_t col = gr.color ? gr.color : TextSecondary;
-      g.FillCircle(25, hy + kHeaderH / 2 + 1, 3.5f, gr.color ? gr.color : Accent, ha);
+      uint32_t mark = gr.color ? gr.color : Accent, col = gr.color ? gr.color : TextSecondary;
+      if (!gr.color && ui.tab != Tab::Upcoming && ui.groupBy == GroupBy::Priority) {
+        if (gr.title == L"Now") mark = col = UrgentCol;
+        else if (gr.title == L"Next") mark = col = HighCol;
+        else mark = TextTertiary;
+      }
+      g.FillCircle(25, hy + kHeaderH / 2 + 1, 3.5f, mark, ha);
       g.Text(gr.title, Font::SmallSemi, R(36, hy + 1, W - 20, hy + kHeaderH + 1), col, ha);
       slot += kHeaderH;
     }

@@ -5,7 +5,7 @@
 
 namespace pebble {
 
-enum class FixtureKind { Preview, Empty, LongTitles, Many, Edge };
+enum class FixtureKind { Preview, Empty, LongTitles, Many, Edge, Priorities };
 
 bool ParseFixture(const std::wstring& name, FixtureKind& out);
 LocalTime PreviewStart();  // fixed reproducible moment: Fri 2026-12-18, 2:45:00 PM

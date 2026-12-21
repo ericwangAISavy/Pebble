@@ -6,6 +6,8 @@
 #include <shlobj.h>
 #include <winsqlite/winsqlite3.h>
 
+#include "../model/Time.h"
+
 namespace pebble {
 
 namespace {
@@ -113,11 +115,61 @@ CREATE TABLE prefs(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 PRAGMA user_version = 3;
 )sql";
 
+// Version 4: a period with a deadline, priority and urgency, and who set each of them.
+const char* kMigrate4 = R"sql(
+ALTER TABLE tasks ADD COLUMN start_day INTEGER;
+ALTER TABLE tasks ADD COLUMN due_day INTEGER;
+ALTER TABLE tasks ADD COLUMN due_minute INTEGER CHECK(due_minute IS NULL OR (due_minute BETWEEN 0 AND 1439 AND due_day IS NOT NULL));
+ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 2 CHECK(priority BETWEEN 1 AND 3);
+ALTER TABLE tasks ADD COLUMN urgency INTEGER NOT NULL DEFAULT 0 CHECK(urgency BETWEEN 0 AND 2);
+ALTER TABLE tasks ADD COLUMN set_by INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN ai_set INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 4;
+)sql";
+
+// The local calendar day (days since 1970-01-01) of a UTC time in milliseconds.
+int64_t LocalDayOf(int64_t utcMs) {
+  if (utcMs <= 0) return 0;
+  ULARGE_INTEGER u;
+  u.QuadPart = static_cast<ULONGLONG>(utcMs) * 10000ULL + 116444736000000000ULL;
+  FILETIME ft{u.LowPart, u.HighPart};
+  SYSTEMTIME utc, local;
+  if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) return 0;
+  return DaysFromCivil(local.wYear, local.wMonth, local.wDay);
+}
+
+bool ValidFields(bool hasDay, bool hasTime, int minute, bool hasStart, int64_t startDay, bool hasDue, int64_t dueDay,
+                 bool hasDueTime, int dueMinute, int priority, int urgency) {
+  if (hasTime && (!hasDay || minute < 0 || minute >= 1440)) return false;
+  if (hasDueTime && (!hasDue || dueMinute < 0 || dueMinute >= 1440)) return false;
+  if (hasStart && hasDue && startDay > dueDay) return false;
+  return priority >= 1 && priority <= 3 && urgency >= 0 && urgency <= 2;
+}
+
 bool ValidItem(const NewTask& t) {
-  return !t.title.empty() && t.title.size() <= kMaxTitle && (!t.hasTime || (t.hasDay && t.minute >= 0 && t.minute < 1440));
+  return !t.title.empty() && t.title.size() <= kMaxTitle &&
+         ValidFields(t.hasDay, t.hasTime, t.minute, t.hasStart, t.startDay, t.hasDue, t.dueDay, t.hasDueTime,
+                     t.dueMinute, t.priority, t.urgency);
 }
 
 }  // namespace
+
+// A typed capture ("#work Review PR !high ^fri"): what you typed is yours, so the AI never changes it.
+// Without a deadline it's planned for today, as before; with one, the deadline decides when it shows.
+NewTask TypedTask(const ParsedCapture& p, int64_t today) {
+  NewTask t;
+  t.title = p.title;
+  t.category = p.category;
+  t.hasDay = !p.hasDue;
+  t.day = today;
+  t.priority = p.priority;
+  t.urgency = p.urgent ? kUrgent : kUrgencyAuto;
+  t.hasDue = p.hasDue;
+  t.dueDay = p.dueDay;
+  t.setBy = (p.explicitCategory ? kSetCategory : 0) | (p.priority != kMedium ? kSetPriority : 0) |
+            (p.urgent ? kSetUrgency : 0) | (p.hasDue ? kSetDue : 0);
+  return t;
+}
 
 Db::~Db() { Close(); }
 
@@ -183,7 +235,8 @@ bool Db::Migrate() {
     return false;
   }
   if (!Begin()) return false;
-  if ((version == 0 && !Exec(kSchema)) || (version < 2 && !Exec(kMigrate2)) || (version < 3 && !Exec(kMigrate3))) {
+  if ((version == 0 && !Exec(kSchema)) || (version < 2 && !Exec(kMigrate2)) || (version < 3 && !Exec(kMigrate3)) ||
+      (version < 4 && !Exec(kMigrate4))) {
     Rollback();
     return false;
   }
@@ -229,11 +282,14 @@ bool Db::ReplaceAll(const Store& s) {
   }
   const int64_t now = UtcMs();
   Stmt task(db_,
-            "INSERT INTO tasks(id, title, category_id, day, minute, done_day, position, created_utc, updated_utc) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            "INSERT INTO tasks(id, title, category_id, day, minute, done_day, position, created_utc, updated_utc, "
+            "start_day, due_day, due_minute, priority, urgency, set_by, ai_set) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   for (auto& t : s.tasks) {
     task.Int(1, t.id).Text(2, t.title).Int(3, t.category).IntOrNull(4, t.hasDay, t.day)
-        .IntOrNull(5, t.hasTime, t.minute).IntOrNull(6, t.done, t.doneDay).Int(7, t.order).Int(8, now).Int(9, now);
+        .IntOrNull(5, t.hasTime, t.minute).IntOrNull(6, t.done, t.doneDay).Int(7, t.order).Int(8, now).Int(9, now)
+        .IntOrNull(10, t.hasStart, t.startDay).IntOrNull(11, t.hasDue, t.dueDay).IntOrNull(12, t.hasDueTime, t.dueMinute)
+        .Int(13, t.priority).Int(14, t.urgency).Int(15, t.setBy).Int(16, t.aiSet);
     if (!task.Run()) {
       Fail("write task");
       Rollback();
@@ -254,7 +310,11 @@ bool Db::Load(Store& s) {
   if (rc != SQLITE_DONE) return Fail("read categories");
 
   std::vector<Task> list;
-  Stmt t(db_, "SELECT id, title, category_id, day, minute, done_day, position FROM tasks ORDER BY position, id");
+  // The day each task was captured, in the local calendar (the default start of its period).
+  Stmt t(db_,
+         "SELECT id, title, category_id, day, minute, done_day, position, start_day, due_day, due_minute, priority, "
+         "urgency, set_by, ai_set, created_utc "
+         "FROM tasks ORDER BY position, id");
   if (!t.Ok()) return Fail("read tasks");
   while ((rc = t.Step()) == SQLITE_ROW) {
     Task k;
@@ -268,6 +328,17 @@ bool Db::Load(Store& s) {
     k.done = !t.ColNull(5);
     k.doneDay = k.done ? t.ColInt(5) : 0;
     k.order = static_cast<int>(t.ColInt(6));
+    k.hasStart = !t.ColNull(7);
+    k.startDay = k.hasStart ? t.ColInt(7) : 0;
+    k.hasDue = !t.ColNull(8);
+    k.dueDay = k.hasDue ? t.ColInt(8) : 0;
+    k.hasDueTime = !t.ColNull(9);
+    k.dueMinute = k.hasDueTime ? static_cast<int>(t.ColInt(9)) : 0;
+    k.priority = static_cast<int>(t.ColInt(10));
+    k.urgency = static_cast<int>(t.ColInt(11));
+    k.setBy = static_cast<int>(t.ColInt(12));
+    k.aiSet = static_cast<int>(t.ColInt(13));
+    k.createdDay = LocalDayOf(t.ColInt(14));
     list.push_back(std::move(k));
   }
   if (rc != SQLITE_DONE) return Fail("read tasks");
@@ -312,13 +383,17 @@ bool Db::ApplyCapture(int64_t captureId, const std::vector<NewTask>& items, std:
   }
   int64_t pos = mx.ColInt(0);
   const int64_t now = UtcMs();
+  const int64_t createdDay = LocalDayOf(now);
   std::vector<Task> made;
   Stmt ins(db_,
-           "INSERT INTO tasks(title, category_id, day, minute, position, capture_id, created_utc, updated_utc) "
-           "VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+           "INSERT INTO tasks(title, category_id, day, minute, position, capture_id, created_utc, updated_utc, "
+           "start_day, due_day, due_minute, priority, urgency, set_by, ai_set) "
+           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   for (auto& it : items) {
     ins.Text(1, it.title).Int(2, it.category).IntOrNull(3, it.hasDay, it.day).IntOrNull(4, it.hasTime, it.minute)
-        .Int(5, ++pos).Int(6, captureId).Int(7, now).Int(8, now);
+        .Int(5, ++pos).Int(6, captureId).Int(7, now).Int(8, now).IntOrNull(9, it.hasStart, it.startDay)
+        .IntOrNull(10, it.hasDue, it.dueDay).IntOrNull(11, it.hasDueTime, it.dueMinute).Int(12, it.priority)
+        .Int(13, it.urgency).Int(14, it.setBy).Int(15, it.aiSet);
     if (!ins.Run()) {
       Fail("apply capture: insert task");
       Rollback();
@@ -334,6 +409,17 @@ bool Db::ApplyCapture(int64_t captureId, const std::vector<NewTask>& items, std:
     t.hasTime = it.hasTime;
     t.minute = it.minute;
     t.order = static_cast<int>(pos);
+    t.hasStart = it.hasStart;
+    t.startDay = it.startDay;
+    t.hasDue = it.hasDue;
+    t.dueDay = it.dueDay;
+    t.hasDueTime = it.hasDueTime;
+    t.dueMinute = it.dueMinute;
+    t.priority = it.priority;
+    t.urgency = it.urgency;
+    t.setBy = it.setBy;
+    t.aiSet = it.aiSet;
+    t.createdDay = createdDay;
     made.push_back(std::move(t));
   }
   Stmt up(db_, "UPDATE captures SET status = 'applied' WHERE id = ? AND status = 'pending'");
@@ -392,6 +478,52 @@ std::vector<PendingCapture> Db::Pending() {
   while (q.Step() == SQLITE_ROW)
     out.push_back({q.ColInt(0), q.ColText(1), q.ColText(2) == L"voice" ? CaptureSource::Voice : CaptureSource::Typed});
   return out;
+}
+
+bool Db::UpdateTask(const Task& t) {
+  if (t.title.empty() || t.title.size() > kMaxTitle ||
+      !ValidFields(t.hasDay, t.hasTime, t.minute, t.hasStart, t.startDay, t.hasDue, t.dueDay, t.hasDueTime, t.dueMinute,
+                   t.priority, t.urgency)) {
+    error_ = L"update task: invalid task";
+    return false;
+  }
+  Stmt up(db_,
+          "UPDATE tasks SET title = ?, category_id = ?, day = ?, minute = ?, start_day = ?, due_day = ?, due_minute = ?, "
+          "priority = ?, urgency = ?, set_by = ?, ai_set = ?, updated_utc = ? WHERE id = ?");
+  up.Text(1, t.title).Int(2, t.category).IntOrNull(3, t.hasDay, t.day).IntOrNull(4, t.hasTime, t.minute)
+      .IntOrNull(5, t.hasStart, t.startDay).IntOrNull(6, t.hasDue, t.dueDay).IntOrNull(7, t.hasDueTime, t.dueMinute)
+      .Int(8, t.priority).Int(9, t.urgency).Int(10, t.setBy).Int(11, t.aiSet).Int(12, UtcMs()).Int(13, t.id);
+  if (!up.Run()) return Fail("update task");
+  if (sqlite3_changes(db_) != 1) {
+    error_ = L"update task: no such task";
+    return false;
+  }
+  return true;
+}
+
+bool Db::DeleteTask(int taskId) {
+  Stmt del(db_, "DELETE FROM tasks WHERE id = ?");
+  del.Int(1, taskId);
+  if (!del.Run()) return Fail("delete task");
+  if (sqlite3_changes(db_) != 1) {
+    error_ = L"delete task: no such task";
+    return false;
+  }
+  return true;
+}
+
+bool Db::RestoreTask(const Task& t) {
+  Stmt ins(db_,
+           "INSERT INTO tasks(id, title, category_id, day, minute, done_day, position, created_utc, updated_utc, "
+           "start_day, due_day, due_minute, priority, urgency, set_by, ai_set) "
+           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const int64_t now = UtcMs();
+  ins.Int(1, t.id).Text(2, t.title).Int(3, t.category).IntOrNull(4, t.hasDay, t.day).IntOrNull(5, t.hasTime, t.minute)
+      .IntOrNull(6, t.done, t.doneDay).Int(7, t.order).Int(8, now).Int(9, now).IntOrNull(10, t.hasStart, t.startDay)
+      .IntOrNull(11, t.hasDue, t.dueDay).IntOrNull(12, t.hasDueTime, t.dueMinute).Int(13, t.priority)
+      .Int(14, t.urgency).Int(15, t.setBy).Int(16, t.aiSet);
+  if (!ins.Run()) return Fail("restore task");
+  return true;
 }
 
 bool Db::SetDone(int taskId, bool done, int64_t today) {

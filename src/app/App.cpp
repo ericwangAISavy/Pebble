@@ -142,15 +142,17 @@ int App::Run(const Options& opt) {
 
   int code = 0;
   if (opt.selfTest) {
-    code = RunSelfTest(*this);
+    code = opt.shots ? RunShots(*this) : RunSelfTest(*this);
     DestroyWindow(hwnd_);
   }
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     if (settings_.hwnd() && IsDialogMessageW(settings_.hwnd(), &msg)) continue;  // Tab, Enter, Esc
+    if (editor_.hwnd() && IsDialogMessageW(editor_.hwnd(), &msg)) continue;
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
+  gfx_.ReleaseImages();  // before COM goes: the images belong to WIC
   CoUninitialize();
   return opt.selfTest ? code : static_cast<int>(msg.wParam);
 }
@@ -243,17 +245,17 @@ void App::RecoverPending() {
   aiQueue_.clear();
   const int64_t today = clock_->Now().day;
   for (const PendingCapture& pc : db_.Pending()) {
-    const ParsedCapture p = ParseCapture(store_, pc.text);
+    const ParsedCapture p = ParseCapture(store_, pc.text, today);
     if (p.title.empty()) {
       db_.MarkCaptureFailed(pc.id);
       continue;
     }
-    if (realAi_ && !p.explicitCategory) {
+    if (realAi_ && !p.Explicit()) {
       aiQueue_.push_back({pc.id, pc.text});
       continue;
     }
     std::vector<Task> made;
-    if (db_.ApplyCapture(pc.id, {{p.title, p.category, true, today, false, 0}}, &made))
+    if (db_.ApplyCapture(pc.id, {TypedTask(p, today)}, &made))
       for (auto& t : made) store_.Put(t);
   }
 }
@@ -561,6 +563,7 @@ void App::Expand() {
 
 void App::Collapse(bool restoreFocus) {
   StopVoice();
+  editor_.Close();  // details belong to the open list
   ui_.mode = Mode::Capsule;
   ui_.glideId = -1;  // a title gliding in the list starts afresh next time
   ui_.menuOpen = false;
@@ -593,7 +596,7 @@ void App::OpenCapture() {
 void App::Commit() {
   const std::wstring text = Trim(ui_.edit.text);
   if (text.empty()) return CancelCapture();
-  const ParsedCapture p = ParseCapture(store_, text);
+  const ParsedCapture p = ParseCapture(store_, text, clock_->Now().day);
   // The original text is saved first; tasks come from it in a separate atomic step.
   const int64_t capture = db_.SaveCapture(text, fromVoice_ ? CaptureSource::Voice : CaptureSource::Typed);
   if (!capture) {
@@ -612,7 +615,7 @@ void App::Commit() {
   fromVoice_ = false;
   ui_.edit.Clear();
   ui_.fieldScrollX = 0;
-  if (realAi_ && !p.explicitCategory) {
+  if (realAi_ && !p.Explicit()) {
     // Saved; Claude sorts it in the background. The capture is safe whatever happens next.
     aiQueue_.push_back({capture, text});
     if (ui_.mode == Mode::Capture) {
@@ -626,8 +629,8 @@ void App::Commit() {
   }
   // "#work Review PR" (or sorting is off): no AI, added for today.
   const Category* cat = store_.CategoryById(p.category);
-  ApplyNow(capture, {{p.title, p.category, true, clock_->Now().day, false, 0}},
-           L"Added to " + (cat ? cat->name : std::wstring(L"Inbox")), false);
+  ApplyNow(capture, {TypedTask(p, clock_->Now().day)}, L"Added to " + (cat ? cat->name : std::wstring(L"Inbox")),
+           false);
   ReturnFocus();
   Render();
 }
@@ -652,6 +655,7 @@ void App::ApplyNow(int64_t capture, const std::vector<NewTask>& items, const std
     if (!firstId) firstId = k.id;
   }
   undoCapture_ = capture;
+  editUndo_.armed = false;  // Undo now means this capture
   if (ui_.mode == Mode::Capture) {
     ui_.mode = Mode::Capsule;
     UpdateHook();
@@ -659,7 +663,7 @@ void App::ApplyNow(int64_t capture, const std::vector<NewTask>& items, const std
   if (ui_.mode == Mode::Panel) {
     const Task& f = made.front();
     const LocalTime now = clock_->Now();
-    ui_.tab = !f.hasDay ? Tab::All : f.day <= now.day ? Tab::Today : Tab::Upcoming;
+    ui_.tab = IsTodayScope(f, now) ? Tab::Today : (f.hasDay || f.hasDue) ? Tab::Upcoming : Tab::All;
     ui_.revealId = firstId;
   }
   ShowFlash(addedLabel, error, true, error ? 6000 : 5000);
@@ -739,6 +743,25 @@ void App::OnAiMessage(WPARAM wp, LPARAM lp) {
 }
 
 void App::UndoLast() {
+  if (editUndo_.armed) {  // the latest action was a hand edit: put the tasks back as they were
+    editUndo_.armed = false;
+    bool ok = true;
+    for (const Task& t : editUndo_.before) {
+      if (editUndo_.deleted) {
+        ok = db_.RestoreTask(t) && ok;
+        if (ok) store_.Put(t);
+      } else if (Task* live = store_.Find(t.id)) {
+        ok = db_.UpdateTask(t) && ok;
+        if (ok) *live = t;
+      }
+    }
+    if (!ok) Notify(L"Pebble couldn't undo that", db_.Error());
+    ShowFlash(editUndo_.deleted ? L"Task restored" : L"Change undone", !ok, false, 1800);
+    editUndo_.before.clear();
+    if (editor_.hwnd()) editor_.Refresh();
+    Render();
+    return;
+  }
   if (!undoCapture_) return;
   std::vector<int> removed;
   if (!db_.UndoCapture(undoCapture_, &removed)) {
@@ -750,6 +773,195 @@ void App::UndoLast() {
   ShowFlash(removed.size() == 1 ? L"Removed 1 task" : L"Removed " + std::to_wstring(removed.size()) + L" tasks", false,
             false, 1800);
   Render();
+}
+
+bool App::EditTask(int id, int fields, const std::function<void(Task&)>& change, const std::wstring& label) {
+  Task* live = store_.Find(id);
+  if (!live) return false;
+  Task next = *live;
+  change(next);
+  next.setBy |= fields;
+  next.aiSet &= ~fields;  // no longer a guess
+  if (!db_.UpdateTask(next)) {
+    ShowFlash(L"Couldn't save that change", true, false, 3000);
+    Notify(L"Pebble couldn't save that change", db_.Error());
+    Render();
+    return false;
+  }
+  editUndo_ = {true, false, {*live}};
+  *live = next;
+  ShowFlash(label, false, true, 5000);
+  if (editor_.hwnd() && editor_.taskId() == id) editor_.Refresh();
+  Render();
+  return true;
+}
+
+void App::DeleteTask(int id) {
+  const Task* t = store_.Find(id);
+  if (!t) return;
+  const Task copy = *t;
+  if (!db_.DeleteTask(id)) {
+    ShowFlash(L"Couldn't delete that task", true, false, 3000);
+    Render();
+    return;
+  }
+  store_.Remove(id);
+  editUndo_ = {true, true, {copy}};
+  if (editor_.hwnd() && editor_.taskId() == id) editor_.Refresh();  // closes it: the task is gone
+  if (ui_.focusAct == Act::Row && ui_.focusArg == id) ui_.focusAct = Act::None;
+  ShowFlash(L"Deleted \u201C" + copy.title + L"\u201D", false, true, 6000);
+  Render();
+}
+
+UINT App::TrackMenu(HMENU m, POINT pt) {
+  HWND before = GetForegroundWindow();
+  menuOpen_ = true;
+  SetForegroundWindow(hwnd_);
+  const UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd_, nullptr);
+  menuOpen_ = false;
+  PostMessageW(hwnd_, WM_NULL, 0, 0);
+  if (before && before != hwnd_ && GetForegroundWindow() == hwnd_ && !ui_.fieldFocused && ui_.focusAct == Act::None)
+    SetForegroundWindow(before);
+  return cmd;
+}
+
+bool App::RowScreenPoint(int id, Act act, POINT& pt) const {
+  for (auto& h : hits_)
+    if (h.act == act && h.arg == id) {
+      pt = {static_cast<LONG>(std::lround(h.r.left * scale_ + padPx_)),
+            static_cast<LONG>(std::lround(h.r.bottom * scale_ + padPx_))};
+      ClientToScreen(hwnd_, &pt);
+      return true;
+    }
+  return false;
+}
+
+namespace {
+enum : UINT {
+  kTmHigh = 3001, kTmMedium, kTmLow,
+  kTmDueToday, kTmDueTomorrow, kTmDueWeek, kTmDueNextWeek, kTmDueMonth, kTmDuePick, kTmDueNone,
+  kTmUrgAuto, kTmUrgYes, kTmUrgNo,
+  kTmEdit, kTmDelete,
+  kTmList = 3100,  // + category index
+};
+
+void AddDeadlineItems(HMENU m, const Task& t, const LocalTime& now) {
+  if (t.hasDue) {
+    std::wstring cur = L"Due " + FormatDate(t.dueDay, L"ddd, MMM d");
+    if (t.hasDueTime) cur += L", " + FormatClock(t.dueMinute);
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, cur.c_str());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  }
+  int64_t d = 0;
+  auto item = [&](UINT id, const wchar_t* words, const wchar_t* label) {
+    ReadDayWords(words, now.day, d);
+    const std::wstring text = std::wstring(label) + L"\t" + FormatDate(d, L"ddd, MMM d");
+    AppendMenuW(m, MF_STRING | (t.hasDue && !t.hasDueTime && t.dueDay == d ? MF_CHECKED : 0), id, text.c_str());
+  };
+  item(kTmDueToday, L"today", L"Today");
+  item(kTmDueTomorrow, L"tomorrow", L"Tomorrow");
+  item(kTmDueWeek, L"this week", L"End of this week");
+  item(kTmDueNextWeek, L"next week", L"End of next week");
+  item(kTmDueMonth, L"end of month", L"End of the month");
+  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m, MF_STRING, kTmDuePick, L"Pick a date or time\u2026");
+  if (t.hasDue) AppendMenuW(m, MF_STRING, kTmDueNone, L"No deadline");
+}
+}  // namespace
+
+void App::ShowTaskMenu(int id, bool deadlineOnly, const POINT* at) {
+  const Task* tp = store_.Find(id);
+  if (!tp) return;
+  const Task t = *tp;
+  const LocalTime now = clock_->Now();
+  POINT pt{};
+  if (at) pt = *at;
+  else if (!RowScreenPoint(id, deadlineOnly ? Act::RowDue : Act::Row, pt)) GetCursorPos(&pt);
+
+  HMENU m = CreatePopupMenu();
+  HMENU due = deadlineOnly ? m : CreatePopupMenu();
+  AddDeadlineItems(due, t, now);
+  if (!deadlineOnly) {
+    HMENU pri = CreatePopupMenu(), urg = CreatePopupMenu(), list = CreatePopupMenu();
+    const UINT radio = MFT_RADIOCHECK;
+    AppendMenuW(pri, MF_STRING | radio | (t.priority == kHigh ? MF_CHECKED : 0), kTmHigh, L"High");
+    AppendMenuW(pri, MF_STRING | radio | (t.priority == kMedium ? MF_CHECKED : 0), kTmMedium, L"Medium");
+    AppendMenuW(pri, MF_STRING | radio | (t.priority == kLow ? MF_CHECKED : 0), kTmLow, L"Low");
+    Task autoT = t;
+    autoT.urgency = kUrgencyAuto;
+    const std::wstring autoLabel = L"Automatic \u2014 " + UrgencyReason(autoT, now);
+    AppendMenuW(urg, MF_STRING | radio | (t.urgency == kUrgencyAuto ? MF_CHECKED : 0), kTmUrgAuto, autoLabel.c_str());
+    AppendMenuW(urg, MF_STRING | radio | (t.urgency == kUrgent ? MF_CHECKED : 0), kTmUrgYes, L"Urgent");
+    AppendMenuW(urg, MF_STRING | radio | (t.urgency == kNotUrgent ? MF_CHECKED : 0), kTmUrgNo, L"Not urgent");
+    for (size_t i = 0; i < store_.categories.size() && i < 90; ++i)
+      AppendMenuW(list, MF_STRING | radio | (store_.categories[i].id == t.category ? MF_CHECKED : 0),
+                  kTmList + static_cast<UINT>(i), store_.categories[i].name.c_str());
+    const wchar_t* priName = t.priority == kHigh ? L"High" : t.priority == kLow ? L"Low" : L"Medium";
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(pri), (std::wstring(L"Priority\t") + priName).c_str());
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(due),
+                (L"Deadline\t" + (t.hasDue ? DeadlineLabel(t, now) : std::wstring(L"None"))).c_str());
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(urg),
+                (std::wstring(L"Urgency\t") + (IsUrgent(t, now) ? L"Urgent" : L"Not urgent")).c_str());
+    const Category* cat = store_.CategoryById(t.category);
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(list),
+                (L"Move to\t" + (cat ? cat->name : std::wstring(L"Inbox"))).c_str());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, kTmEdit, L"Edit details\u2026\tEnter");
+    AppendMenuW(m, MF_STRING, kTmDelete, L"Delete\tDel");
+  }
+  const UINT cmd = TrackMenu(m, pt);
+  DestroyMenu(m);  // destroys the submenus too
+
+  auto setDue = [&](const wchar_t* words, const wchar_t* label) {
+    int64_t d = 0;
+    if (!ReadDayWords(words, now.day, d)) return;
+    EditTask(id, kSetDue, [&](Task& x) {
+      x.hasDue = true, x.dueDay = d, x.hasDueTime = false;
+      if (x.hasStart && x.startDay > d) x.hasStart = false;
+    }, std::wstring(L"Due ") + label);
+  };
+  const auto setPri = [&](int p, const wchar_t* name) {
+    EditTask(id, kSetPriority, [&](Task& x) { x.priority = p; }, std::wstring(name) + L" priority");
+  };
+  switch (cmd) {
+    case kTmHigh: setPri(kHigh, L"High"); break;
+    case kTmMedium: setPri(kMedium, L"Medium"); break;
+    case kTmLow: setPri(kLow, L"Low"); break;
+    case kTmDueToday: setDue(L"today", L"today"); break;
+    case kTmDueTomorrow: setDue(L"tomorrow", L"tomorrow"); break;
+    case kTmDueWeek: setDue(L"this week", L"end of this week"); break;
+    case kTmDueNextWeek: setDue(L"next week", L"end of next week"); break;
+    case kTmDueMonth: setDue(L"end of month", L"end of the month"); break;
+    case kTmDueNone:
+      EditTask(id, kSetDue | kSetStart, [](Task& x) { x.hasDue = x.hasDueTime = x.hasStart = false; }, L"No deadline");
+      break;
+    case kTmUrgAuto: EditTask(id, kSetUrgency, [](Task& x) { x.urgency = kUrgencyAuto; }, L"Urgency: automatic"); break;
+    case kTmUrgYes: EditTask(id, kSetUrgency, [](Task& x) { x.urgency = kUrgent; }, L"Marked urgent"); break;
+    case kTmUrgNo: EditTask(id, kSetUrgency, [](Task& x) { x.urgency = kNotUrgent; }, L"Marked not urgent"); break;
+    case kTmDelete: DeleteTask(id); break;
+    case kTmDuePick:
+    case kTmEdit: OpenEditor(id); break;
+    default:
+      if (cmd >= kTmList && cmd < kTmList + store_.categories.size()) {
+        const Category c = store_.categories[cmd - kTmList];
+        EditTask(id, kSetCategory, [&](Task& x) { x.category = c.id; }, L"Moved to " + c.name);
+      }
+  }
+}
+
+void App::OpenEditor(int id) {
+  if (!store_.Find(id)) return;
+  editor_.get = [this](int tid) { return static_cast<const Task*>(store_.Find(tid)); };
+  editor_.edit = [this](int tid, int fields, const TaskEditor::Change& change, const std::wstring& label) {
+    return EditTask(tid, fields, change, label);
+  };
+  editor_.onDelete = [this](int tid) { DeleteTask(tid); };
+  editor_.now = [this] { return clock_->Now(); };
+  editor_.lists.clear();
+  for (auto& c : store_.categories) editor_.lists.push_back({c.id, c.name});
+  if (ui_.mode == Mode::Capsule) Expand();
+  const RECT beside{visual_.l, visual_.t, visual_.r, visual_.b};
+  editor_.Show(hwnd_, icon_, id, beside, anchor_.h == HAlign::Right);
 }
 
 void App::CancelCapture() {
@@ -916,6 +1128,7 @@ void App::LoadPrefs() {
   ui_.tucked = db_.GetPrefInt("tucked", 0) != 0;
   ui_.pinned = db_.GetPrefInt("pinned", 0) != 0;
   ui_.tab = static_cast<Tab>(std::clamp(db_.GetPrefInt("view", 0), 0, 2));
+  ui_.groupBy = db_.GetPrefInt("group", 0) == 1 ? GroupBy::List : GroupBy::Priority;
   ui_.identity = std::clamp(db_.GetPrefInt("engine", 0), 0, 2);  // last known: no wrong logo while checking
   // "R,T,x,y": docked side, which way the list opens, and the anchor point on screen.
   const std::wstring d = db_.GetPref("dock");
@@ -937,6 +1150,7 @@ void App::SavePrefs() {
   db_.SetPrefInt("tucked", ui_.tucked);
   db_.SetPrefInt("pinned", ui_.pinned);
   db_.SetPrefInt("view", static_cast<int>(ui_.tab));
+  db_.SetPrefInt("group", static_cast<int>(ui_.groupBy));
   db_.SetPrefInt("engine", ui_.identity);
   if (anchorSet_) {
     wchar_t d[64];
@@ -1188,7 +1402,8 @@ void App::SetHidden(bool hidden) {
 void App::Activate(Act act, int arg, bool fromKeyboard) {
   const LocalTime now = clock_->Now();
   // An open view menu closes on any click that isn't one of its own items.
-  if (ui_.menuOpen && act != Act::ViewMenu && act != Act::Tab && act != Act::Pin) {
+  if (ui_.menuOpen && act != Act::ViewMenu && act != Act::Tab && act != Act::Pin &&
+      act != Act::GroupBy) {
     ui_.menuOpen = false;
     if (act == Act::List || act == Act::Surface) return Render();
   }
@@ -1234,7 +1449,16 @@ void App::Activate(Act act, int arg, bool fromKeyboard) {
       UpdateHook();
       break;
     case Act::Row:
-      if (!fromKeyboard) break;
+      if (!fromKeyboard) {
+        const ULONGLONG t = GetTickCount64();
+        if (lastRowClick_ == arg && t - lastRowClickAt_ <= GetDoubleClickTime()) {
+          lastRowClick_ = 0;
+          return OpenEditor(arg);
+        }
+        lastRowClick_ = arg;
+        lastRowClickAt_ = t;
+        break;
+      }
       [[fallthrough]];
     case Act::Check:
       if (const Task* t = store_.Find(arg)) {
@@ -1249,6 +1473,11 @@ void App::Activate(Act act, int arg, bool fromKeyboard) {
     case Act::Tab:
       ui_.tab = static_cast<Tab>(arg);
       ui_.scroll = 0;
+      ui_.menuOpen = false;
+      SavePrefs();
+      break;
+    case Act::GroupBy:
+      ui_.groupBy = arg == 1 ? GroupBy::List : GroupBy::Priority;
       ui_.menuOpen = false;
       SavePrefs();
       break;
@@ -1290,6 +1519,12 @@ void App::Activate(Act act, int arg, bool fromKeyboard) {
       break;
     case Act::Undo:
       UndoLast();
+      return;
+    case Act::RowMore:
+      ShowTaskMenu(arg, false, nullptr);
+      return;
+    case Act::RowDue:
+      ShowTaskMenu(arg, true, nullptr);
       return;
     default:
       break;
@@ -1475,10 +1710,37 @@ bool App::OnKey(WPARAM vk) {
     case VK_UP: MoveFocus(-1, true); return true;
     case VK_RETURN:
     case VK_SPACE:
+      // On a task, Enter opens its details and Space ticks it off.
+      if (vk == VK_RETURN && ui_.focusAct == Act::Row && ui_.mode == Mode::Panel) {
+        const Task* t = store_.Find(ui_.focusArg);
+        if (t && !t->done) {
+          OpenEditor(ui_.focusArg);
+          return true;
+        }
+      }
       if (ui_.focusAct != Act::None) Activate(ui_.focusAct, ui_.focusArg, true);
       return true;
     case '1': case '2': case '3':
       if (ctrl && ui_.mode == Mode::Panel) { Activate(Act::Tab, static_cast<int>(vk - '1'), true); return true; }
+      return false;
+    case VK_APPS:  // also Shift+F10
+      if (ui_.mode == Mode::Panel && ui_.focusAct == Act::Row) {
+        const Task* t = store_.Find(ui_.focusArg);
+        if (t && !t->done) ShowTaskMenu(ui_.focusArg, false, nullptr);
+        return true;
+      }
+      return false;
+    case VK_DELETE:
+      if (ui_.mode == Mode::Panel && ui_.focusAct == Act::Row && store_.Find(ui_.focusArg)) {
+        DeleteTask(ui_.focusArg);
+        return true;
+      }
+      return false;
+    case 'Z':
+      if (ctrl && (editUndo_.armed || undoCapture_)) {
+        UndoLast();
+        return true;
+      }
       return false;
     default: return false;
   }
@@ -1635,7 +1897,9 @@ void App::CheckFullscreen() {
 LRESULT CALLBACK App::MouseHook(int code, WPARAM wp, LPARAM lp) {
   if (code == HC_ACTION && g_app && (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN)) {
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
-    if (!g_app->menuOpen_ && !g_app->visual_.Contains(m->pt.x, m->pt.y))
+    RECT er{};
+    const bool inEditor = g_app->editor_.hwnd() && GetWindowRect(g_app->editor_.hwnd(), &er) && PtInRect(&er, m->pt);
+    if (!g_app->menuOpen_ && !inEditor && !g_app->visual_.Contains(m->pt.x, m->pt.y))
       PostMessageW(g_app->hwnd_, WM_APP_OUTSIDE, 0, 0);
   }
   return CallNextHookEx(nullptr, code, wp, lp);
@@ -1711,9 +1975,21 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONUP: {
       POINT pt;
       GetCursorPos(&pt);
+      const D2D1_POINT_2F p = ClientToDip(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+      const Hit* h = ui_.mode == Mode::Panel ? HitAt(p.x, p.y) : nullptr;
+      if (h && (h->act == Act::Row || h->act == Act::Check || h->act == Act::RowMore || h->act == Act::RowDue)) {
+        const Task* t = store_.Find(h->arg);
+        if (t && !t->done) {
+          ShowTaskMenu(h->arg, false, &pt);
+          return 0;
+        }
+      }
       ShowMenu(pt);
       return 0;
     }
+    case WM_SYSKEYDOWN:
+      if (wp == VK_F10 && KeyDown(VK_SHIFT) && OnKey(VK_APPS)) return 0;
+      break;
     case WM_MOUSEWHEEL:
       OnWheel(GET_WHEEL_DELTA_WPARAM(wp));
       return 0;

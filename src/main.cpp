@@ -147,7 +147,24 @@ int RunParse(const std::wstring& note, const std::wstring& claudeExe, const std:
       swprintf_s(when, L" %04d-%02u-%02u", y, m, d);
       if (it.hasTime) swprintf_s(when + wcslen(when), 64 - wcslen(when), L" %02d:%02d", it.minute / 60, it.minute % 60);
     }
-    report += L"item=" + it.title + L" | " + it.category + (it.sure ? L"" : L" (unsure)") + when + L"\n";
+    std::wstring extra = it.priority == 3 ? L" | High" : it.priority == 1 ? L" | Low" : L" | Medium";
+    if (it.urgent) extra += L" | urgent";
+    auto date = [](int64_t day) {
+      int y;
+      unsigned m, d;
+      CivilFromDays(day, y, m, d);
+      wchar_t b[16];
+      swprintf_s(b, L"%04d-%02u-%02u", y, m, d);
+      return std::wstring(b);
+    };
+    if (it.hasDue) extra += L" | due " + date(it.dueDay);
+    if (it.hasDueTime) {
+      wchar_t b[8];
+      swprintf_s(b, L" %02d:%02d", it.dueMinute / 60, it.dueMinute % 60);
+      extra += b;
+    }
+    if (it.hasStart) extra += L" | starts " + date(it.startDay);
+    report += L"item=" + it.title + L" | " + it.category + (it.sure ? L"" : L" (unsure)") + when + extra + L"\n";
   }
   report += L"raw=" + FromUtf8(r.raw) + L"\n";
   WriteReport((outDir.empty() ? std::wstring(L".") : outDir) + L"\\parse.txt", report);
@@ -176,6 +193,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (a == L"--preview") opt.preview = true;
     else if (a == L"--frozen") opt.frozenClock = true;
     else if (a == L"--selftest") opt.selfTest = opt.preview = opt.frozenClock = true;
+    else if (a == L"--shots") opt.selfTest = opt.shots = opt.preview = opt.frozenClock = true;
     else if (a == L"--voice=fail") opt.voiceFail = true;
     else if (!Value(a, L"--fixture=").empty()) {
       opt.fixtureGiven = ParseFixture(Value(a, L"--fixture="), opt.fixture);

@@ -16,7 +16,10 @@ enum class Act {
   Field, FieldMic, VoiceCancel, VoiceConfirm, VoiceRetry, VoiceSetup, VoiceType, Undo, List,
   Tuck,      // the progress ring: tucks the capsule into the edge
   Add,       // the capsule's + button
-  ViewMenu   // "Today ⌄": opens the view menu
+  ViewMenu,  // "Today ⌄": opens the view menu
+  GroupBy,   // view menu: group the list by priority (arg 0) or by list (arg 1)
+  RowMore,   // a row's "..." button: the task menu (priority, deadline, urgency, list, edit, delete)
+  RowDue     // a row's deadline chip: the deadline choices
 };
 
 // Interactive region produced while drawing; input is routed through these.
@@ -46,6 +49,7 @@ struct UiState {
   bool tucked = false;    // resting as the small orb at the edge (the capsule comes back on demand)
   bool menuOpen = false;  // the Today/Upcoming/All menu
   Tab tab = Tab::Today;
+  GroupBy groupBy = GroupBy::Priority;
   bool completedOpen = false;
   float scroll = 0, contentH = 0, viewH = 0;
   TextEdit edit;
