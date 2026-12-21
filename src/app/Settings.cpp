@@ -1,5 +1,7 @@
 #include "Settings.h"
 
+#include "DarkUi.h"
+
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -174,7 +176,7 @@ void SettingsWindow::DrawTab(const DRAWITEMSTRUCT* d, int index) {
       b->SetColor(col(theme::base::CardEdge));
       rt->DrawRoundedRectangle(pill, b.Get(), 1.f);
     }
-    if (d->itemState & ODS_FOCUS) {
+    if ((d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT)) {  // keyboard focus only
       b->SetColor(col(theme::Accent, 0.9f));
       rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(0.75f, 0.75f, w - 0.75f, h - 0.75f), r + 0.5f, r + 0.5f),
                                b.Get(), 1.5f);
@@ -255,7 +257,7 @@ void SettingsWindow::Create(HWND owner) {
   ambNote_ = make(L"STATIC", L"Pebble takes on the colours around it. Text stays readable.", SS_LEFT, 0);
   ambSwitch_ = make(L"BUTTON", L"Match my background", WS_TABSTOP | BS_OWNERDRAW, kIdAmbSwitch);
   updLabel_ = make(L"STATIC", L"Keep Pebble up to date", SS_LEFT | SS_NOTIFY, kIdUpdLabel);
-  updNote_ = make(L"STATIC", L"Version " PEBBLE_VERSION L". Updates install while you\u2019re away from Pebble.", SS_LEFT, 0);
+  updNote_ = make(L"STATIC", L"Version " PEBBLE_VERSION L" \u00b7 updates install while you\u2019re away", SS_LEFT, 0);
   updSwitch_ = make(L"BUTTON", L"Keep Pebble up to date", WS_TABSTOP | BS_OWNERDRAW, kIdUpdSwitch);
   switch_ = make(L"BUTTON", L"Start with Windows", WS_TABSTOP | BS_OWNERDRAW, kIdSwitch);
   for (int i = 0; i < 3; ++i) tabs_[i] = make(L"BUTTON", kTabNames[i], WS_TABSTOP | BS_OWNERDRAW, kIdTab + i);
@@ -266,8 +268,8 @@ void SettingsWindow::Create(HWND owner) {
                  SS_LEFT, 0);
   aiStatus_ = make(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0);
   aiDetail_ = make(L"STATIC", L"", SS_LEFT, 0);
-  aiCheck_ = make(L"BUTTON", L"Check again", WS_TABSTOP | BS_PUSHBUTTON, kIdAiCheck);
-  aiSignIn_ = make(L"BUTTON", L"Sign in\u2026", WS_TABSTOP | BS_PUSHBUTTON, kIdAiSignIn);
+  aiCheck_ = make(L"BUTTON", L"Check again", WS_TABSTOP | BS_OWNERDRAW, kIdAiCheck);
+  aiSignIn_ = make(L"BUTTON", L"Sign in\u2026", WS_TABSTOP | BS_OWNERDRAW, kIdAiSignIn);
   aiLink_ = make(L"STATIC", L"Install Claude Code \u2197", SS_RIGHT | SS_NOTIFY, kIdAiLink);
   codexTitle_ = make(L"STATIC", L"Codex", SS_LEFT, 0);
   codexStatus_ = make(L"STATIC", L"", SS_LEFT, 0);
@@ -278,15 +280,14 @@ void SettingsWindow::Create(HWND owner) {
                SS_LEFT, 0);
   statusLabel_ = make(L"STATIC", L"", SS_LEFT, 0);
   link_ = make(L"STATIC", L"Get a key \u2197", SS_RIGHT | SS_NOTIFY, kIdLink);
-  edit_ = make(L"EDIT", L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 0, WS_EX_CLIENTEDGE);
+  edit_ = make(L"EDIT", L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 0);
   resultLabel_ = make(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0);
-  remove_ = make(L"BUTTON", L"Remove key", WS_TABSTOP | BS_PUSHBUTTON, kIdRemove);
-  close_ = make(L"BUTTON", L"Close", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL);
+  remove_ = make(L"BUTTON", L"Remove key", WS_TABSTOP | BS_OWNERDRAW, kIdRemove);
+  close_ = make(L"BUTTON", L"Close", WS_TABSTOP | BS_OWNERDRAW, IDCANCEL);
   save_ = make(L"BUTTON", L"Save", WS_TABSTOP | BS_OWNERDRAW, IDOK);  // drawn as the accent primary button
   SendMessageW(edit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Paste your Deepgram API key"));
   SendMessageW(edit_, EM_LIMITTEXT, 200, 0);
   SetWindowTheme(edit_, L"DarkMode_CFD", nullptr);
-  for (HWND b : {remove_, close_, aiCheck_, aiSignIn_}) SetWindowTheme(b, L"DarkMode_Explorer", nullptr);
   pages_[kGeneral] = {appearance_, opacityLabel_, opacityValue_, slider_, opacityNote_, ambLabel_, ambSwitch_, ambNote_,
                       startupTitle_, startupLabel_, switch_, updLabel_, updSwitch_, updNote_};
   pages_[kVoice] = {title_, desc_, statusLabel_, link_, edit_, remove_, save_};
@@ -364,7 +365,10 @@ void SettingsWindow::Layout() {
   place(desc_, kPad, g + 34, inner, 56);
   place(statusLabel_, kPad, g + 98, inner - 110, 22);
   place(link_, kW - kPad - 110, g + 98, 110, 22);
-  place(edit_, kPad, g + 128, inner, 32);
+  {
+    const RECT in = darkui::FieldInset(RECT{Px(kPad), Px(g + 126), Px(kPad + inner), Px(g + 162)}, dpi_);
+    MoveWindow(edit_, in.left, in.top, in.right - in.left, in.bottom - in.top, TRUE);
+  }
   place(remove_, kPad, g + 176, 112, 32);
   place(save_, kW - kPad - 96, g + 176, 96, 32);
   // AI sorting
@@ -379,7 +383,7 @@ void SettingsWindow::Layout() {
   place(codexStatus_, kPad, g + 246, inner, 38);
   // Footer
   place(resultLabel_, kPad, kH - 46, inner - 110, 20);
-  place(close_, kW - kPad - 96, kH - 52, 96, 32);
+  place(close_, kW - kPad - 96, kH - 52, 96, 34);
 }
 
 void SettingsWindow::SetOpacityText() {
@@ -595,6 +599,7 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       HDC dc = reinterpret_cast<HDC>(wp);
       FillRect(dc, &rc, bg_);
       HBRUSH line = CreateSolidBrush(Rgb(theme::base::CardEdge));
+      if (page_ == kVoice) darkui::PaintFields(hwnd_, dc, {edit_}, dpi_);
       std::vector<float> lines = {kTop - 8};
       if (page_ == kGeneral) lines.push_back(kTop + 190);
       if (page_ == kAi) lines.push_back(kTop + 208);
@@ -657,28 +662,13 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         DrawSwitch(d, startup);
         return TRUE;
       }
-      if (d->hwndItem != save_) break;
-      const bool disabled = d->itemState & ODS_DISABLED, pressed = d->itemState & ODS_SELECTED;
-      FillRect(d->hDC, &d->rcItem, bg_);
-      const uint32_t fill = disabled ? theme::base::CardEdge : pressed ? theme::AccentDeep : theme::AccentFill;
-      HBRUSH b = CreateSolidBrush(Rgb(fill));
-      HPEN pen = CreatePen(PS_SOLID, 1, Rgb((d->itemState & ODS_FOCUS) ? theme::White : fill));
-      HGDIOBJ ob = SelectObject(d->hDC, b), op = SelectObject(d->hDC, pen);
-      const int rad = Px(8);
-      RoundRect(d->hDC, d->rcItem.left, d->rcItem.top, d->rcItem.right, d->rcItem.bottom, rad, rad);
-      SelectObject(d->hDC, ob);
-      SelectObject(d->hDC, op);
-      DeleteObject(b);
-      DeleteObject(pen);
-      wchar_t text[32];
-      GetWindowTextW(save_, text, 32);
-      SetBkMode(d->hDC, TRANSPARENT);
-      SetTextColor(d->hDC, Rgb(disabled ? theme::TextSecondary : theme::OnAccent));
-      HGDIOBJ of = SelectObject(d->hDC, strong_);
-      RECT tr = d->rcItem;
-      DrawTextW(d->hDC, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-      SelectObject(d->hDC, of);
-      return TRUE;
+      using darkui::Button;
+      if (d->hwndItem == save_) return darkui::DrawButton(d, Button::Primary, strong_, theme::base::Surface, dpi_), TRUE;
+      if (d->hwndItem == aiSignIn_) return darkui::DrawButton(d, Button::Primary, strong_, theme::base::Surface, dpi_), TRUE;
+      if (d->hwndItem == remove_) return darkui::DrawButton(d, Button::Danger, body_, theme::base::Surface, dpi_), TRUE;
+      if (d->hwndItem == close_ || d->hwndItem == aiCheck_)
+        return darkui::DrawButton(d, Button::Secondary, body_, theme::base::Surface, dpi_), TRUE;
+      break;
     }
     case WM_NOTIFY: {
       auto* nm = reinterpret_cast<NMHDR*>(lp);
@@ -709,6 +699,10 @@ LRESULT SettingsWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       }
       break;
     case WM_COMMAND:
+      if (reinterpret_cast<HWND>(lp) == edit_ && (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS)) {
+        const RECT fr = darkui::FieldFrame(edit_, dpi_);
+        InvalidateRect(hwnd_, &fr, TRUE);  // the frame lights up while typing
+      }
       switch (LOWORD(wp)) {
         case IDOK: Save(); return 0;
         case IDCANCEL: Close(); return 0;

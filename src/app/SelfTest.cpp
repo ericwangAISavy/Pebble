@@ -172,6 +172,85 @@ int SelfTest::RunShots() {
   a_.UndoLast();
   t = a_.store_.Find(deck);
   Check(t && t->title == L"Finish the board deck" && t->priority == kHigh, "Undo restores a deleted task as it was");
+  // Opening one task after another, with the title box holding the caret and nothing typed, must leave
+  // every task as it was (it once saved the first task's title onto each one opened after it).
+  {
+    const int ids[] = {TaskId(L"Review prototype"), TaskId(L"Buy coffee"), TaskId(L"Renew passport"), deck};
+    const wchar_t* names[] = {L"Review prototype", L"Buy coffee", L"Renew passport", L"Finish the board deck"};
+    for (int id : ids) {
+      a_.OpenEditor(id);
+      Pump(120);
+    }
+    a_.editor_.Close();
+    Pump(150);
+    bool same = true;
+    std::wstring got;
+    for (int i = 0; i < 4; ++i) {
+      const Task* x = a_.store_.Find(ids[i]);
+      if (!x || x->title != names[i]) same = false, got += (x ? x->title : L"?") + L"; ";
+    }
+    Check(same, "switching tasks in details never renames them", got);
+    a_.OpenEditor(ids[0]);
+    Pump(120);
+    Check(a_.editor_.TitleText() == L"Review prototype", "details shows the task that was opened",
+          a_.editor_.TitleText());
+    a_.editor_.Close();
+  }
+  // The task menu, captured while it is open (a timer fires inside the menu's own loop).
+  {
+    static SelfTest* self = nullptr;
+    self = this;
+    a_.ui_.focusAct = Act::None;
+    const int pid = TaskId(L"Send the Q3 report");
+    SetTimer(nullptr, 0, 900, [](HWND, UINT, UINT_PTR id, DWORD) {
+      KillTimer(nullptr, id);
+      HWND menu = nullptr;  // the open menu: the visible one (Windows keeps hidden menu windows about)
+      for (HWND w = FindWindowExW(nullptr, nullptr, L"#32768", nullptr); w; w = FindWindowExW(nullptr, w, L"#32768", nullptr))
+        if (IsWindowVisible(w)) menu = w;
+      if (menu) {
+        RedrawWindow(menu, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+        DwmFlush();
+        Sleep(60);
+        RECT mr{};
+        GetWindowRect(menu, &mr);
+        RECT area{mr.left - 16, mr.top - 16, mr.right + 16, mr.bottom + 16};
+        self->Capture(L"p10-task-menu", &area, 0);
+      }
+      EndMenu();
+    });
+    a_.ShowTaskMenu(pid, App::MenuPart::All, nullptr);
+    SetTimer(nullptr, 0, 900, [](HWND, UINT, UINT_PTR id, DWORD) {
+      KillTimer(nullptr, id);
+      HWND menu = nullptr;  // the open menu: the visible one (Windows keeps hidden menu windows about)
+      for (HWND w = FindWindowExW(nullptr, nullptr, L"#32768", nullptr); w; w = FindWindowExW(nullptr, w, L"#32768", nullptr))
+        if (IsWindowVisible(w)) menu = w;
+      if (menu) {
+        RedrawWindow(menu, nullptr, nullptr, RDW_UPDATENOW | RDW_ALLCHILDREN);
+        DwmFlush();
+        Sleep(60);
+        RECT mr{};
+        GetWindowRect(menu, &mr);
+        RECT area{mr.left - 16, mr.top - 16, mr.right + 16, mr.bottom + 16};
+        self->Capture(L"p11-priority-menu", &area, 0);
+      }
+      EndMenu();
+    });
+    a_.ShowTaskMenu(pid, App::MenuPart::Priority, nullptr);
+  }
+  // Settings, each page.
+  {
+    a_.OpenSettings(SettingsWindow::kGeneral);
+    const wchar_t* names[] = {L"p12-settings-general", L"p13-settings-voice", L"p14-settings-ai"};
+    for (int pg = 0; pg < 3; ++pg) {
+      a_.settings_.ShowPage(pg);
+      Pump(500);
+      RECT sr{};
+      GetWindowRect(a_.settings_.hwnd(), &sr);
+      RECT area{sr.left - 12, sr.top - 12, sr.right + 12, sr.bottom + 12};
+      Capture(names[pg], &area, 200);
+    }
+    if (a_.settings_.hwnd()) DestroyWindow(a_.settings_.hwnd());
+  }
   fprintf(log_, "\n%d passed, %d failed\n", passes_, fails_);
   fclose(log_);
   return fails_;

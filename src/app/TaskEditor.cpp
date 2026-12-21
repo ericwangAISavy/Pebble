@@ -1,5 +1,7 @@
 #include "TaskEditor.h"
 
+#include "DarkUi.h"
+
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
@@ -62,6 +64,7 @@ void TaskEditor::Show(HWND owner, HICON icon, int taskId, RECT beside, bool dock
     CommitTitle();
     for (int i = 0; i < 3; ++i) CommitWhen(i);
   }
+  const bool other = id_ != taskId || !hwnd_;
   id_ = taskId;
   if (!hwnd_) Create(owner);
   if (!hwnd_) return;
@@ -75,7 +78,7 @@ void TaskEditor::Show(HWND owner, HICON icon, int taskId, RECT beside, bool dock
   x = std::clamp(x, static_cast<int>(wa.left), static_cast<int>(wa.right) - w);
   const int y = std::clamp(static_cast<int>(beside.top), static_cast<int>(wa.top), static_cast<int>(wa.bottom) - h);
   SetWindowPos(hwnd_, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-  Refresh();
+  Refresh(other);
   ShowWindow(hwnd_, SW_SHOW);
   SetForegroundWindow(hwnd_);
   SetFocus(title_);
@@ -106,7 +109,9 @@ void TaskEditor::Create(HWND owner) {
   if (!field_) field_ = CreateSolidBrush(Rgb(theme::base::Field));
   dpi_ = owner ? GetDpiForWindow(owner) : 96;
   const DWORD style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-  const DWORD ex = WS_EX_CONTROLPARENT | WS_EX_TOOLWINDOW;
+  // Owned by Pebble, so it has no taskbar button; a normal caption (a tool window's close button
+  // showed red at rest in dark mode).
+  const DWORD ex = WS_EX_CONTROLPARENT;
   RECT r{0, 0, Px(kW), Px(kH)};
   AdjustWindowRectExForDpi(&r, style, FALSE, ex, dpi_);
   hwnd_ = CreateWindowExW(ex, kClass, L"Task details", style, 0, 0, r.right - r.left, r.bottom - r.top, owner,
@@ -116,7 +121,10 @@ void TaskEditor::Create(HWND owner) {
   DwmSetWindowAttribute(hwnd_, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
   COLORREF caption = Rgb(theme::base::Surface);
   DwmSetWindowAttribute(hwnd_, 35 /*DWMWA_CAPTION_COLOR*/, &caption, sizeof(caption));
-  if (icon_) SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_));
+  if (icon_) {
+    SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_));
+    SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon_));
+  }
 
   auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD st, int id, DWORD exStyle = 0) {
     return CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | st, 0, 0, 10, 10, hwnd_,
@@ -135,9 +143,9 @@ void TaskEditor::Create(HWND owner) {
       seg_[g][i] = make(L"BUTTON", kSegNames[g][i], WS_TABSTOP | BS_OWNERDRAW | (i == 0 ? WS_GROUP : 0),
                         kIdSeg + g * 3 + i);
   reason_ = make(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0);
-  dueEdit_ = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | WS_GROUP, kIdDue, WS_EX_CLIENTEDGE);
-  startEdit_ = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kIdStart, WS_EX_CLIENTEDGE);
-  planEdit_ = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kIdPlan, WS_EX_CLIENTEDGE);
+  dueEdit_ = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | WS_GROUP, kIdDue);
+  startEdit_ = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kIdStart);
+  planEdit_ = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, kIdPlan);
   HWND edits[3] = {dueEdit_, startEdit_, planEdit_};
   for (int i = 0; i < 3; ++i) {
     SendMessageW(edits[i], EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(kCue[i]));
@@ -145,13 +153,11 @@ void TaskEditor::Create(HWND owner) {
     hint_[i] = make(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0);
   }
   for (int i = 0; i < 5; ++i) chip_[i] = make(L"BUTTON", kChipNames[i], WS_TABSTOP | BS_OWNERDRAW, kIdChip + i);
-  list_ = make(WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | WS_GROUP, kIdList);
+  list_ = make(L"BUTTON", L"", WS_TABSTOP | BS_OWNERDRAW | WS_GROUP, kIdList);
   footer_ = make(L"STATIC", L"Saves as you go", SS_LEFT, 0);
-  delete_ = make(L"BUTTON", L"Delete task", WS_TABSTOP | BS_PUSHBUTTON, kIdDelete);
+  delete_ = make(L"BUTTON", L"Delete task", WS_TABSTOP | BS_OWNERDRAW, kIdDelete);
   done_ = make(L"BUTTON", L"Done", WS_TABSTOP | BS_OWNERDRAW, IDOK);
   for (HWND e : {title_, dueEdit_, startEdit_, planEdit_}) SetWindowTheme(e, L"DarkMode_CFD", nullptr);
-  SetWindowTheme(list_, L"DarkMode_CFD", nullptr);
-  SetWindowTheme(delete_, L"DarkMode_Explorer", nullptr);
   MakeFonts();
   Layout();
 }
@@ -177,7 +183,12 @@ void TaskEditor::MakeFonts() {
   for (HWND hnt : hint_) set(hnt, small_);
   set(footer_, small_);
   for (HWND e : {title_, dueEdit_, startEdit_, planEdit_})
-    SendMessageW(e, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Px(6), Px(6)));
+    SendMessageW(e, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
+}
+
+void TaskEditor::PlaceField(HWND h, float x, float y, float w, float hgt) {
+  const RECT in = darkui::FieldInset(RECT{Px(x), Px(y), Px(x + w), Px(y + hgt)}, dpi_);
+  SetWindowPos(h, nullptr, in.left, in.top, in.right - in.left, in.bottom - in.top, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void TaskEditor::Layout() {
@@ -186,7 +197,7 @@ void TaskEditor::Layout() {
     SetWindowPos(h, nullptr, Px(x), Px(y), Px(w), Px(hgt), SWP_NOZORDER | SWP_NOACTIVATE);
   };
   const float iw = kW - 2 * kPad;
-  place(title_, kPad, 18, iw, 36);
+  PlaceField(title_, kPad, 14, iw, 42);
   // Priority and urgency: two rows of three segments.
   const float segW = (iw - 8) / 3;
   const float rows[2] = {88, 152};
@@ -198,7 +209,7 @@ void TaskEditor::Layout() {
   place(reason_, kPad + 2, 188, iw - 2, 18);
   place(label_[2], kPad, 218, 120, 20);
   place(aiTag_[1], kPad + 70, 220, 24, 16);
-  place(dueEdit_, kPad, 240, iw, 32);
+  PlaceField(dueEdit_, kPad, 240, iw, 34);
   place(hint_[0], kPad + 2, 276, iw - 2, 18);
   // Deadline shortcuts, as wide as their words.
   HDC dc = GetDC(hwnd_);
@@ -217,19 +228,19 @@ void TaskEditor::Layout() {
   const float colW = (iw - 12) / 2;
   place(label_[3], kPad, 340, colW, 20);
   place(label_[4], kPad + colW + 12, 340, colW, 20);
-  place(startEdit_, kPad, 362, colW, 32);
-  place(planEdit_, kPad + colW + 12, 362, colW, 32);
+  PlaceField(startEdit_, kPad, 362, colW, 34);
+  PlaceField(planEdit_, kPad + colW + 12, 362, colW, 34);
   place(hint_[1], kPad + 2, 398, colW - 2, 18);
   place(hint_[2], kPad + colW + 14, 398, colW - 2, 18);
   place(label_[5], kPad, 428, 120, 20);
   place(aiTag_[2], kPad + 36, 430, 24, 16);
-  place(list_, kPad, 450, iw, 240);
+  place(list_, kPad, 450, iw, 34);
   place(footer_, kPad, 522, iw - 210, 20);
   place(delete_, kW - kPad - 96 - 8 - 104, 514, 104, 34);
   place(done_, kW - kPad - 96, 514, 96, 34);
 }
 
-void TaskEditor::Refresh() {
+void TaskEditor::Refresh(bool reload) {
   if (!hwnd_ || !get) return;
   const Task* t = get(id_);
   if (!t) {  // deleted (or undone away): nothing left to edit
@@ -237,25 +248,26 @@ void TaskEditor::Refresh() {
     return;
   }
   loading_ = true;
-  const HWND focus = GetFocus();
+  // Text being typed for this task stays; another task's text never does.
+  if (fieldsFor_ != id_) reload = true;
+  const HWND focus = reload ? nullptr : GetFocus();
   if (focus != title_ && Text(title_) != t->title) SetWindowTextW(title_, t->title.c_str());
   for (int i = 0; i < 3; ++i) {
     const HWND e = i == 0 ? dueEdit_ : i == 1 ? startEdit_ : planEdit_;
     if (focus != e) SetWhenText(i);
   }
+  fieldsFor_ = id_;
   const LocalTime n = now ? now() : LocalTime{};
   SetWindowTextW(reason_, UrgencyReason(*t, n).c_str());
   ShowWindow(aiTag_[0], (t->aiSet & kSetPriority) ? SW_SHOWNA : SW_HIDE);
   ShowWindow(aiTag_[1], (t->aiSet & kSetDue) ? SW_SHOWNA : SW_HIDE);
   ShowWindow(aiTag_[2], (t->aiSet & kSetCategory) ? SW_SHOWNA : SW_HIDE);
   EnableWindow(startEdit_, t->hasDue);  // a period needs a deadline to end at
-  SendMessageW(list_, CB_RESETCONTENT, 0, 0);
-  int sel = 0;
-  for (size_t i = 0; i < lists.size(); ++i) {
-    SendMessageW(list_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lists[i].second.c_str()));
-    if (lists[i].first == t->category) sel = static_cast<int>(i);
-  }
-  SendMessageW(list_, CB_SETCURSEL, sel, 0);
+  std::wstring listName = L"Inbox";
+  for (auto& l : lists)
+    if (l.first == t->category) listName = l.second;
+  SetWindowTextW(list_, listName.c_str());
+  InvalidateRect(list_, nullptr, FALSE);
   for (auto& g : seg_)
     for (HWND b : g) InvalidateRect(b, nullptr, FALSE);
   for (HWND c : chip_) InvalidateRect(c, nullptr, FALSE);
@@ -337,6 +349,7 @@ void TaskEditor::Apply(int fields, const Change& change, const std::wstring& lab
 
 void TaskEditor::CommitTitle() {
   if (!hwnd_ || !get) return;
+  if (fieldsFor_ != id_) return;  // the box still holds another task's title
   const Task* t = get(id_);
   const std::wstring s = Text(title_);
   if (!t || s.empty() || s == t->title) {
@@ -347,7 +360,7 @@ void TaskEditor::CommitTitle() {
 }
 
 void TaskEditor::CommitWhen(int which) {
-  if (!hwnd_ || !get) return;
+  if (!hwnd_ || !get || fieldsFor_ != id_) return;
   const Task* t = get(id_);
   if (!t) return;
   const HWND e = which == 0 ? dueEdit_ : which == 1 ? startEdit_ : planEdit_;
@@ -388,6 +401,8 @@ void TaskEditor::CommitWhen(int which) {
           L"Planned for " + FormatDayLabel(day, n.day));
   }
 }
+
+std::wstring TaskEditor::TitleText() const { return title_ ? Text(title_) : L""; }
 
 std::wstring TaskEditor::DueHint() const {
   wchar_t b[256] = L"";
@@ -476,17 +491,51 @@ void TaskEditor::DrawChip(const DRAWITEMSTRUCT* d, int i) {
   SelectObject(dc, of);
 }
 
-void TaskEditor::DrawPrimary(const DRAWITEMSTRUCT* d) {
+// The list: a field-like button with the list's name and a chevron; it opens a menu of the lists.
+void TaskEditor::DrawListButton(const DRAWITEMSTRUCT* d) {
+  HDC dc = d->hDC;
+  FillRect(dc, &d->rcItem, bg_);
+  const bool focus = (d->itemState & ODS_FOCUS) && !(d->itemState & ODS_NOFOCUSRECT);
   const bool pressed = d->itemState & ODS_SELECTED;
-  FillRect(d->hDC, &d->rcItem, bg_);
-  const uint32_t fill = pressed ? theme::AccentDeep : theme::AccentFill;
-  RoundFill(d->hDC, d->rcItem, Px(8), fill, (d->itemState & ODS_FOCUS) ? theme::White : fill);
-  SetBkMode(d->hDC, TRANSPARENT);
-  SetTextColor(d->hDC, Rgb(theme::OnAccent));
-  HGDIOBJ of = SelectObject(d->hDC, strong_);
+  RoundFill(dc, d->rcItem, Px(20), pressed ? theme::base::Card : theme::base::Field,
+            focus ? theme::Accent : theme::base::CardEdge);
+  wchar_t name[128] = L"";
+  GetWindowTextW(d->hwndItem, name, 128);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, Rgb(theme::TextPrimary));
+  HGDIOBJ of = SelectObject(dc, body_);
   RECT tr = d->rcItem;
-  DrawTextW(d->hDC, L"Done", -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-  SelectObject(d->hDC, of);
+  tr.left += Px(12);
+  tr.right -= Px(34);
+  DrawTextW(dc, name, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+  // The chevron.
+  const int cx = d->rcItem.right - Px(18), cy = (d->rcItem.top + d->rcItem.bottom) / 2;
+  HPEN pen = CreatePen(PS_SOLID, std::max(1, Px(1.6f)), Rgb(theme::TextSecondary));
+  HGDIOBJ op = SelectObject(dc, pen);
+  MoveToEx(dc, cx - Px(4.5f), cy - Px(2), nullptr);
+  LineTo(dc, cx, cy + Px(2.5f));
+  LineTo(dc, cx + Px(4.5f) + 1, cy - Px(2) - 1);
+  SelectObject(dc, op);
+  DeleteObject(pen);
+  SelectObject(dc, of);
+}
+
+void TaskEditor::PickList() {
+  const Task* t = get ? get(id_) : nullptr;
+  if (!t) return;
+  HMENU m = CreatePopupMenu();
+  for (size_t i = 0; i < lists.size() && i < 200; ++i)
+    AppendMenuW(m, MF_STRING | MFT_RADIOCHECK | (lists[i].first == t->category ? MF_CHECKED : 0),
+                static_cast<UINT_PTR>(i + 1), lists[i].second.c_str());
+  RECT r{};
+  GetWindowRect(list_, &r);
+  const UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, r.left, r.bottom + Px(4),
+                                    hwnd_, nullptr);
+  DestroyMenu(m);
+  if (cmd >= 1 && cmd <= lists.size()) {
+    const auto l = lists[cmd - 1];
+    if (l.first != t->category) Apply(kSetCategory, [l](Task& x) { x.category = l.first; }, L"Moved to " + l.second);
+  }
 }
 
 LRESULT CALLBACK TaskEditor::Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -498,7 +547,7 @@ LRESULT CALLBACK TaskEditor::Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   auto* self = reinterpret_cast<TaskEditor*>(GetWindowLongPtrW(h, GWLP_USERDATA));
   if (msg == WM_NCDESTROY) {
     SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-    if (self) self->hwnd_ = nullptr;
+    if (self) self->hwnd_ = nullptr, self->fieldsFor_ = 0;
     return DefWindowProcW(h, msg, wp, lp);
   }
   return self && self->hwnd_ == h ? self->Handle(msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
@@ -517,6 +566,7 @@ LRESULT TaskEditor::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         FillRect(dc, &l, line);
       }
       DeleteObject(line);
+      darkui::PaintFields(hwnd_, dc, {title_, dueEdit_, startEdit_, planEdit_}, dpi_);
       return 1;
     }
     case WM_CTLCOLORSTATIC: {
@@ -547,7 +597,9 @@ LRESULT TaskEditor::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DRAWITEM: {
       const auto* d = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
-      if (d->hwndItem == done_) return DrawPrimary(d), TRUE;
+      if (d->hwndItem == done_) return darkui::DrawButton(d, darkui::Button::Primary, strong_, theme::base::Surface, dpi_), TRUE;
+      if (d->hwndItem == delete_) return darkui::DrawButton(d, darkui::Button::Danger, body_, theme::base::Surface, dpi_), TRUE;
+      if (d->hwndItem == list_) return DrawListButton(d), TRUE;
       for (int g = 0; g < 2; ++g)
         for (int i = 0; i < 3; ++i)
           if (d->hwndItem == seg_[g][i]) return DrawSegment(d, g, i), TRUE;
@@ -603,13 +655,14 @@ LRESULT TaskEditor::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         SetWhenText(0);
         return 0;
       }
-      if (id == kIdList && code == CBN_SELCHANGE && !loading_) {
-        const int sel = static_cast<int>(SendMessageW(list_, CB_GETCURSEL, 0, 0));
-        if (sel >= 0 && sel < static_cast<int>(lists.size())) {
-          const auto l = lists[sel];
-          Apply(kSetCategory, [l](Task& x) { x.category = l.first; }, L"Moved to " + l.second);
-        }
+      if (id == kIdList && code == BN_CLICKED) {
+        PickList();
         return 0;
+      }
+      if ((id == kIdTitle || id == kIdDue || id == kIdStart || id == kIdPlan) &&
+          (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+        const RECT fr = darkui::FieldFrame(reinterpret_cast<HWND>(lp), dpi_);
+        InvalidateRect(hwnd_, &fr, TRUE);  // the frame lights up while typing
       }
       if (id == kIdDelete) {
         const int victim = id_;

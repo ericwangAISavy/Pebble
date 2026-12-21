@@ -1,8 +1,11 @@
 #include "App.h"
+
+#include "DarkUi.h"
 #include "Startup.h"
 #include "Update.h"
 #include "Version.h"
 
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <shellscalingapi.h>
@@ -123,7 +126,13 @@ int App::Run(const Options& opt) {
 
   RegisterShortcut();
   taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
-  icon_ = MakeIcon(GetSystemMetrics(SM_CXSMICON) * 2);
+  // The tray and the windows show Pebble's own logo, the same one as Pebble.exe (assets\pebble.ico).
+  darkui::EnableDarkMenus();
+  HINSTANCE inst = GetModuleHandleW(nullptr);
+  if (FAILED(LoadIconMetric(inst, MAKEINTRESOURCEW(1), LIM_SMALL, &trayIcon_))) trayIcon_ = nullptr;
+  if (FAILED(LoadIconMetric(inst, MAKEINTRESOURCEW(1), LIM_LARGE, &icon_))) icon_ = nullptr;
+  if (!icon_) icon_ = MakeIcon(GetSystemMetrics(SM_CXSMICON) * 2);
+  if (!trayIcon_) trayIcon_ = icon_;
   AddTrayIcon();
   if (!storageWarning_.empty()) {
     Notify(L"Pebble couldn't open your tasks", storageWarning_);
@@ -1825,7 +1834,7 @@ void App::AddTrayIcon() {
   nid_.uID = 1;
   nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
   nid_.uCallbackMessage = WM_APP_TRAY;
-  nid_.hIcon = icon_;
+  nid_.hIcon = trayIcon_;
   wcscpy_s(nid_.szTip, (L"Pebble \u2014 " + ui_.shortcutLabel + L" to capture").c_str());
   Shell_NotifyIconW(NIM_ADD, &nid_);
   nid_.uVersion = NOTIFYICON_VERSION_4;

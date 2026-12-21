@@ -156,6 +156,7 @@ class App {
   void ShowMenu(POINT pt);
   void CheckFullscreen();
   HICON MakeIcon(int size);
+  HICON trayIcon_ = nullptr;  // the small logo for the notification area
 
   Options opt_;
   HINSTANCE inst_ = nullptr;

@@ -28,7 +28,9 @@ class TaskEditor {
   // Opens (or moves to) the task, beside the given screen rect (Pebble), on its inner side.
   void Show(HWND owner, HICON icon, int taskId, RECT beside, bool dockedRight);
   void Close();
-  void Refresh();  // the task changed elsewhere (Undo, a menu): show it as it is now
+  // The task changed elsewhere (Undo, a menu): show it as it is now. A field being typed in keeps its
+  // text, unless reload: a different task is being shown, so every field must be its.
+  void Refresh(bool reload = false);
   HWND hwnd() const { return hwnd_; }
   int taskId() const { return id_; }
 
@@ -37,6 +39,7 @@ class TaskEditor {
   HWND dueEdit() const { return dueEdit_; }
   HWND segment(int group, int i) const { return seg_[group][i]; }
   std::wstring DueHint() const;
+  std::wstring TitleText() const;
   std::wstring UrgencyText() const;
 
  private:
@@ -47,7 +50,9 @@ class TaskEditor {
   void Layout();
   void DrawSegment(const DRAWITEMSTRUCT* d, int group, int i);
   void DrawChip(const DRAWITEMSTRUCT* d, int i);
-  void DrawPrimary(const DRAWITEMSTRUCT* d);
+  void DrawListButton(const DRAWITEMSTRUCT* d);
+  void PickList();
+  void PlaceField(HWND h, float x, float y, float w, float hgt);
   int Px(float dip) const;
 
   // Field commits. Each returns quietly when nothing changed.
@@ -66,7 +71,7 @@ class TaskEditor {
   HWND dueEdit_ = nullptr, startEdit_ = nullptr, planEdit_ = nullptr;
   HWND hint_[3] = {};        // what each date field reads as
   HWND chip_[5] = {};        // deadline shortcuts
-  HWND list_ = nullptr;      // combobox
+  HWND list_ = nullptr;      // a button showing the list; opens a menu of the lists
   HWND delete_ = nullptr, done_ = nullptr, footer_ = nullptr;
   HFONT body_ = nullptr, strong_ = nullptr, small_ = nullptr, titleFont_ = nullptr, tiny_ = nullptr;
   HBRUSH bg_ = nullptr, field_ = nullptr;
@@ -75,6 +80,7 @@ class TaskEditor {
   int id_ = 0;
   bool hintBad_[3] = {};
   bool loading_ = false;
+  int fieldsFor_ = 0;  // the task whose text the fields hold; nothing typed is saved to any other
   std::wstring shown_[3];    // the text each date field had when last shown (unchanged: nothing to save)
 };
 
