@@ -18,9 +18,8 @@ Visuals approved 2026-12-19 (self-test 54/54, captures in `selftest/`). Integrat
 - The text field is a small custom editor (caret, selection, clipboard, IME via the
   system composition window). The caret does not blink, so idle CPU stays at zero.
 - `build.ps1` calls `cl` directly; no `.vcxproj` is needed for a tree this small.
-- Shortcut: Ctrl+Alt+Space is preferred, but on this machine another app owns it, so Pebble
-  falls back through Ctrl+Shift+Space → Win+Alt+Space → Ctrl+Alt+N and shows the one it got
-  (tray tip, menu, empty state). A settings UI for the shortcut is still to come.
+- No hotkeys or shortcut keys (removed in 0.4.1 at the user's request). Tab, arrows, Enter, Space and Esc still
+  work in the list, and normal editing keys in text fields.
 - Another always-on-top tool on this machine (Eureka) covers the top-right corner with an
   invisible window that still catches clicks. Pebble re-raises itself within the topmost band
   (never activating) at start, on expand/capture, and shortly after every foreground change.
@@ -31,16 +30,15 @@ Visuals approved 2026-12-19 (self-test 54/54, captures in `selftest/`). Integrat
 | Resting | 44 DIP tall pill, content-fit width 232–360 DIP, 16 DIP inside the work area. Mark · title · lavender "in 15 min" · progress ring · mic. Narrow: hide progress, then truncate title. Hovering a truncated title widens the pill to show it in full. |
 | Expanded | 370 × 540 DIP (height capped at work area − 32). Anchor corner fixed. Header (mark, Pebble, pin, collapse) → Up Next card with 6-segment countdown → Today / Upcoming / All → grouped list (only part that scrolls) → fixed capture field. Category colour dots with text labels. |
 | Up Next | Nearest future timed task today. Shown once (not repeated in the list). Card disappears when nothing is scheduled. Overdue items stay in Today with a muted coral time. Unscheduled tasks live in All. |
-| Capture | Ctrl+Alt+Space turns the pill into a text field (or focuses the panel field). Enter saves, Escape cancels, both return focus to the previous app. `#work …` files straight into a category; anything else goes to Inbox. |
+| Capture | The + button turns the pill into a text field (or focuses the panel field). Enter saves, Escape cancels, both return focus to the previous app. `#work …` files straight into a category; anything else goes to Inbox. |
 | Voice (simulated) | Mic → Listening (dot, level bars, timer) with labelled Cancel (×) and Done (✓); Transcribing; then the transcript lands in the field to confirm. Failure offers Retry or Type instead. Every voice state carries a "SIMULATED" chip. |
-| Focus | Timer ticks only redraw. Clicking the pill/list never takes focus; only the text field, mic, shortcut and menu do. |
+| Focus | Timer ticks only redraw. Clicking the pill/list never takes focus; only the text field, mic and menu do. |
 | Dismiss | Outside click collapses unless pinned. Drafts survive collapse. Tray icon: show/hide, reset position, quit. |
 | Edges | Anchor corner follows the quadrant the surface sits in, so it expands inward near any edge. Display/DPI/work-area changes re-clamp onto the nearest monitor; tray "Reset position" is the manual recovery. |
 | Time | Redraw at minute boundaries, on resume and on clock/timezone change. Reduced motion stills the voice meter. |
 
 ## OS limitations and fallbacks
-- Exclusive-fullscreen apps cover topmost windows → Pebble hides while a fullscreen app owns its monitor; the shortcut still summons capture.
-- Shortcut already registered elsewhere → tray notice; shortcut becomes configurable later.
+- Exclusive-fullscreen apps cover topmost windows → Pebble hides while a fullscreen app owns its monitor.
 - Windows blocks focusing elevated apps from a normal process → focus is left as-is.
 
 ## Prototype acceptance

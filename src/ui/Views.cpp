@@ -119,7 +119,7 @@ void DrawField(ViewCtx& c, D2D1_RECT_F rect, const std::wstring& placeholder) {
   if (ui.edit.text.empty()) {
     ui.fieldScrollX = 0;
     c.g.Text(placeholder, Font::Body, rect, caretOn ? TextTertiary : TextSecondary);
-    // While it has the caret, the empty field shows the shortcuts it understands.
+    // While it has the caret, the empty field shows the tags it understands.
     if (caretOn && placeholder == L"Add a task") {
       const float px = rect.left + c.g.TextWidth(placeholder, Font::Body) + 14;
       if (px + 90 < rect.right)
@@ -987,8 +987,7 @@ void DrawViewMenu(ViewCtx& c, float W) {
   if (ma < 0.01f) return;
   const float itemH = 34;
   const float top = 40 - 6 * (1 - ma);
-  const float tipsH = 64;  // the keyboard tips at the bottom
-  const D2D1_RECT_F mr = R(12, top, 12 + 236, top + 8 + 3 * itemH + 9 + 2 * itemH + 9 + itemH + 9 + tipsH);
+  const D2D1_RECT_F mr = R(12, top, 12 + 236, top + 8 + 3 * itemH + 9 + 2 * itemH + 9 + itemH + 8);
   if (ui.menuOpen) AddHit(c, R(0, 0, W, 10000), Act::List, 0, false);  // a click elsewhere just closes it
   g.PushLayer(R(0, 0, W, mr.bottom + 20), ma);
   g.Shadow(mr, 12, 1.f);
@@ -1001,9 +1000,6 @@ void DrawViewMenu(ViewCtx& c, float W) {
     if (hov > 0.01f) g.FillRR(ir, 8, White, 0.06f * hov);
     if (static_cast<int>(ui.tab) == i) IconCheck(g, ir.left + 16, y + itemH / 2, 12, Cyan, 1.f, 1.8f);
     g.Text(kViewNames[i], Font::Body, R(ir.left + 34, y, ir.right - 8, y + itemH), TextPrimary);
-    static const wchar_t* keys[] = {L"Ctrl+1", L"Ctrl+2", L"Ctrl+3"};
-    g.Text(keys[i], Font::Small, R(ir.left + 34, y, ir.right - 10, y + itemH), TextTertiary, 1.f,
-           DWRITE_TEXT_ALIGNMENT_TRAILING);
     if (Focused(c, Act::Tab, i)) FocusRing(c, ir, 8);
     if (ui.menuOpen) AddHit(c, ir, Act::Tab, i, true, kViewNames[i]);
     y += itemH;
@@ -1031,22 +1027,6 @@ void DrawViewMenu(ViewCtx& c, float W) {
   if (Focused(c, Act::Pin)) FocusRing(c, pr, 8);
   if (ui.menuOpen) AddHit(c, pr, Act::Pin, 0, true, ui.pinned ? L"Unpin" : L"Pin open");
   y += itemH;
-  // What the keys do on a task, so nobody has to find them by accident.
-  g.Line(mr.left + 14, y + 4.5f, mr.right - 14, y + 4.5f, White, 0.08f, 1.f);
-  y += 9;
-  // Each key in the secondary tone, what it does in the tertiary one.
-  auto tip = [&](float ty, std::initializer_list<std::pair<const wchar_t*, const wchar_t*>> items) {
-    float x = mr.left + 16;
-    for (auto& [key, what] : items) {
-      g.Text(key, Font::Small, R(x, ty, mr.right - 8, ty + 18), TextSecondary);
-      x += g.TextWidth(key, Font::Small) + 5;
-      g.Text(what, Font::Small, R(x, ty, mr.right - 8, ty + 18), TextTertiary);
-      x += g.TextWidth(what, Font::Small) + 16;
-    }
-  };
-  tip(y, {{L"1 2 3", L"priority"}, {L"Space", L"done"}});
-  tip(y + 18, {{L"Enter", L"details"}, {L"Del", L"delete"}});
-  tip(y + 36, {{L"Alt+\u2191\u2193", L"or drag to reorder"}});
   g.PopLayer();
 }
 
@@ -1230,7 +1210,7 @@ void DrawPanel(ViewCtx& c, D2D1_SIZE_F size) {
     const float my = listTop + (listBottom - listTop) / 2 - 10 + 6 * (1 - ea);
     if (ea < 0.999f) g.PushLayer(R(0, listTop, W, listBottom), ea);
     g.Text(msg, Font::Body, R(20, my - 12, W - 20, my + 10), TextSecondary, 1.f, DWRITE_TEXT_ALIGNMENT_CENTER);
-    g.Text(L"Press N or " + ui.shortcutLabel + L" to add one", Font::Small, R(20, my + 10, W - 20, my + 30),
+    g.Text(L"Add one below, or say it", Font::Small, R(20, my + 10, W - 20, my + 30),
            TextTertiary, 1.f, DWRITE_TEXT_ALIGNMENT_CENTER);
     if (ea < 0.999f) g.PopLayer();
   }

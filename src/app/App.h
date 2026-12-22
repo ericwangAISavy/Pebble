@@ -132,7 +132,7 @@ class App {
   enum class MenuPart { All, Deadline, Priority };
   void ShowTaskMenu(int id, MenuPart part, const POINT* at);
   void SetPriority(int id, int priority);
-  // Moving rows by hand: pick up, let go (or put back), or one step with Alt+Up / Alt+Down.
+  // Moving rows by hand: pick up, let go (or put back), or one step from the task menu.
   void StartRowDrag(int id);
   void EndRowDrag(bool commit);
   bool MoveRow(int id, int dir);
@@ -251,9 +251,6 @@ class App {
   bool hidden_ = false;
   bool suppressed_ = false;  // a fullscreen app owns our monitor
   bool menuOpen_ = false;
-  bool hotkeyOk_ = false;
-  UINT hotkeyMods_ = 0, hotkeyVk_ = 0;
-  void RegisterShortcut();
   void RaiseTopmost();
   NOTIFYICONDATAW nid_{};
   HICON icon_ = nullptr;

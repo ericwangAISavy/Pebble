@@ -39,7 +39,7 @@ struct Task {
   int aiSet = 0;            // SetBy bits: fields the AI filled in (shown with an "AI" tag until changed)
   int64_t createdDay = 0;
 
-  // Where you put it by hand (dragging, or Alt+Up/Down). 0 = Pebble sorts it.
+  // Where you put it by hand (dragging, or Move up/down). 0 = Pebble sorts it.
   int place = 0;      // its position in your own order, shared by every view
   int lane = 0;       // kept in Now (1), Next (2) or Later (3) whatever its rank says; 0 = by rank
   int placeLane = 0;  // the lane its rank gave when placed (0..2): once it becomes more pressing than

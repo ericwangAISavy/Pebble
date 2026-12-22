@@ -42,7 +42,6 @@ constexpr UINT_PTR kTimerMinute = 1, kTimerFlash = 2, kTimerHover = 3, kTimerVoi
                      kTimerUpdate = 11, kTimerUpdateIdle = 12, kTimerRowDrag = 13;
 constexpr UINT kAmbientEveryMs = 2500;  // the background is re-read this often while Pebble is shown
 constexpr double kIdleDelayMs = 1500;  // Pebble settles to its idle opacity this long after use
-constexpr int kHotkeyCapture = 1;
 
 enum MenuId : UINT {
   IDM_TOGGLE = 100, IDM_OPEN, IDM_CAPTURE, IDM_PIN, IDM_RESET, IDM_ADVANCE, IDM_REWIND, IDM_VOICEFAIL, IDM_QUIT, IDM_SETTINGS, IDM_UNDO,
@@ -124,7 +123,6 @@ int App::Run(const Options& opt) {
     anchorSet_ = true;
   }
 
-  RegisterShortcut();
   taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
   // The tray and the windows show Pebble's own logo, the same one as Pebble.exe (assets\pebble.ico).
   darkui::EnableDarkMenus();
@@ -136,10 +134,6 @@ int App::Run(const Options& opt) {
   AddTrayIcon();
   if (!storageWarning_.empty()) {
     Notify(L"Pebble couldn't open your tasks", storageWarning_);
-  } else if (!hotkeyOk_ || ui_.shortcutLabel != L"Ctrl+Alt+Space") {
-    Notify(L"Ctrl+Alt+Space is taken by another app",
-           hotkeyOk_ ? L"Pebble is using " + ui_.shortcutLabel + L" to capture instead."
-                     : L"No capture shortcut was free. Use the tray menu to capture.");
   }
   fgHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundHook, 0, 0,
                             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -164,27 +158,6 @@ int App::Run(const Options& opt) {
   gfx_.ReleaseImages();  // before COM goes: the images belong to WIC
   CoUninitialize();
   return opt.selfTest ? code : static_cast<int>(msg.wParam);
-}
-
-// Preferred shortcut first; fall back when another app already owns it.
-void App::RegisterShortcut() {
-  struct Candidate { UINT mods, vk; const wchar_t* label; };
-  const Candidate list[] = {
-      {MOD_CONTROL | MOD_ALT, VK_SPACE, L"Ctrl+Alt+Space"},
-      {MOD_CONTROL | MOD_SHIFT, VK_SPACE, L"Ctrl+Shift+Space"},
-      {MOD_WIN | MOD_ALT, VK_SPACE, L"Win+Alt+Space"},
-      {MOD_CONTROL | MOD_ALT, 'N', L"Ctrl+Alt+N"},
-  };
-  for (const auto& c : list) {
-    if (RegisterHotKey(hwnd_, kHotkeyCapture, c.mods | MOD_NOREPEAT, c.vk)) {
-      hotkeyOk_ = true;
-      hotkeyMods_ = c.mods;
-      hotkeyVk_ = c.vk;
-      ui_.shortcutLabel = c.label;
-      return;
-    }
-  }
-  ui_.shortcutLabel = L"the tray menu";
 }
 
 // Stay above other always-on-top windows without activating.
@@ -1031,11 +1004,10 @@ void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
 
   HMENU m = CreatePopupMenu();
   const UINT radio = MFT_RADIOCHECK;
-  // The number keys set priority on a focused task; the menu shows them as shortcuts.
   auto addPriority = [&](HMENU pri) {
-    AppendMenuW(pri, MF_STRING | radio | (t.priority == kHigh ? MF_CHECKED : 0), kTmHigh, L"High\t1");
-    AppendMenuW(pri, MF_STRING | radio | (t.priority == kMedium ? MF_CHECKED : 0), kTmMedium, L"Medium\t2");
-    AppendMenuW(pri, MF_STRING | radio | (t.priority == kLow ? MF_CHECKED : 0), kTmLow, L"Low\t3");
+    AppendMenuW(pri, MF_STRING | radio | (t.priority == kHigh ? MF_CHECKED : 0), kTmHigh, L"High");
+    AppendMenuW(pri, MF_STRING | radio | (t.priority == kMedium ? MF_CHECKED : 0), kTmMedium, L"Medium");
+    AppendMenuW(pri, MF_STRING | radio | (t.priority == kLow ? MF_CHECKED : 0), kTmLow, L"Low");
   };
   if (priorityOnly) addPriority(m);
   HMENU due = deadlineOnly ? m : priorityOnly ? nullptr : CreatePopupMenu();
@@ -1066,13 +1038,13 @@ void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
                 (L"Move to\t" + (cat ? cat->name : std::wstring(L"Inbox"))).c_str());
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     RowMove step{id, ui_.tab, ui_.groupBy};
-    AppendMenuW(m, MF_STRING | (StepMove(store_, now, id, -1, step) ? 0 : MF_GRAYED), kTmUp, L"Move up\tAlt+\u2191");
-    AppendMenuW(m, MF_STRING | (StepMove(store_, now, id, +1, step) ? 0 : MF_GRAYED), kTmDown, L"Move down\tAlt+\u2193");
+    AppendMenuW(m, MF_STRING | (StepMove(store_, now, id, -1, step) ? 0 : MF_GRAYED), kTmUp, L"Move up");
+    AppendMenuW(m, MF_STRING | (StepMove(store_, now, id, +1, step) ? 0 : MF_GRAYED), kTmDown, L"Move down");
     if (std::any_of(store_.tasks.begin(), store_.tasks.end(), [](const Task& x) { return !x.done && x.place; }))
       AppendMenuW(m, MF_STRING, kTmAutoOrder, L"Sort everything automatically");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, kTmEdit, L"Edit details\u2026\tEnter");
-    AppendMenuW(m, MF_STRING, kTmDelete, L"Delete\tDel");
+    AppendMenuW(m, MF_STRING, kTmEdit, L"Edit details\u2026");
+    AppendMenuW(m, MF_STRING, kTmDelete, L"Delete");
   }
   const UINT cmd = TrackMenu(m, pt);
   DestroyMenu(m);  // destroys the submenus too
@@ -1933,34 +1905,10 @@ bool App::OnKey(WPARAM vk) {
       }
       if (ui_.focusAct != Act::None) Activate(ui_.focusAct, ui_.focusArg, true);
       return true;
-    case '1': case '2': case '3':
-      if (ctrl && ui_.mode == Mode::Panel) { Activate(Act::Tab, static_cast<int>(vk - '1'), true); return true; }
-      // On a focused task: 1 High, 2 Medium, 3 Low.
-      if (!ctrl && ui_.mode == Mode::Panel && ui_.focusAct == Act::Row && !ui_.fieldFocused) {
-        const Task* t = store_.Find(ui_.focusArg);
-        if (t && !t->done) {
-          const int p = vk == '1' ? kHigh : vk == '2' ? kMedium : kLow;
-          if (t->priority != p) SetPriority(ui_.focusArg, p);
-          return true;
-        }
-      }
-      return false;
-    case VK_APPS:  // also Shift+F10
+    case VK_APPS:  // the Menu key, the keyboard's right-click
       if (ui_.mode == Mode::Panel && ui_.focusAct == Act::Row) {
         const Task* t = store_.Find(ui_.focusArg);
         if (t && !t->done) ShowTaskMenu(ui_.focusArg, MenuPart::All, nullptr);
-        return true;
-      }
-      return false;
-    case VK_DELETE:
-      if (ui_.mode == Mode::Panel && ui_.focusAct == Act::Row && store_.Find(ui_.focusArg)) {
-        DeleteTask(ui_.focusArg);
-        return true;
-      }
-      return false;
-    case 'Z':
-      if (ctrl && (editUndo_.armed || undoCapture_)) {
-        UndoLast();
         return true;
       }
       return false;
@@ -1970,14 +1918,7 @@ bool App::OnKey(WPARAM vk) {
 
 void App::OnChar(wchar_t ch) {
   if (ui_.voice != Voice::Off) return;
-  if (!ui_.fieldFocused) {
-    if ((ch == L'n' || ch == L'N') && ui_.mode == Mode::Panel) {
-      ui_.fieldFocused = true;
-      ui_.focusVisible = false;
-      Render();
-    }
-    return;
-  }
+  if (!ui_.fieldFocused) return;
   if (ch < 0x20 || ch == 0x7F) return;
   ui_.edit.Insert(std::wstring(1, ch));
   Render();
@@ -2027,7 +1968,7 @@ void App::AddTrayIcon() {
   nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
   nid_.uCallbackMessage = WM_APP_TRAY;
   nid_.hIcon = trayIcon_;
-  wcscpy_s(nid_.szTip, (L"Pebble \u2014 " + ui_.shortcutLabel + L" to capture").c_str());
+  wcscpy_s(nid_.szTip, L"Pebble");
   Shell_NotifyIconW(NIM_ADD, &nid_);
   nid_.uVersion = NOTIFYICON_VERSION_4;
   Shell_NotifyIconW(NIM_SETVERSION, &nid_);
@@ -2037,8 +1978,7 @@ void App::ShowMenu(POINT pt) {
   HMENU m = CreatePopupMenu();
   AppendMenuW(m, MF_STRING, IDM_TOGGLE, hidden_ ? L"Show Pebble" : L"Hide Pebble");
   AppendMenuW(m, MF_STRING, IDM_OPEN, L"Open list");
-  AppendMenuW(m, MF_STRING | (hotkeyOk_ ? 0 : 0), IDM_CAPTURE,
-              hotkeyOk_ ? (L"Capture\t" + ui_.shortcutLabel).c_str() : L"Capture (no shortcut free)");
+  AppendMenuW(m, MF_STRING, IDM_CAPTURE, L"Add a task");
   AppendMenuW(m, MF_STRING | (ui_.pinned ? MF_CHECKED : 0), IDM_PIN, L"Keep list open");
   AppendMenuW(m, MF_STRING, IDM_TUCK, ui_.tucked ? L"Show capsule" : L"Tuck into edge");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -2212,16 +2152,6 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       ShowMenu(pt);
       return 0;
     }
-    case WM_SYSKEYDOWN:
-      if (wp == VK_F10 && KeyDown(VK_SHIFT) && OnKey(VK_APPS)) return 0;
-      // Alt+Up / Alt+Down move the focused task.
-      if ((wp == VK_UP || wp == VK_DOWN) && ui_.mode == Mode::Panel && ui_.focusAct == Act::Row && !ui_.fieldFocused &&
-          ui_.voice == Voice::Off && !ui_.drag.active) {
-        ui_.focusVisible = true;
-        MoveRow(ui_.focusArg, wp == VK_UP ? -1 : +1);
-        return 0;
-      }
-      break;
     case WM_MOUSEWHEEL:
       OnWheel(GET_WHEEL_DELTA_WPARAM(wp));
       return 0;
@@ -2234,9 +2164,6 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_IME_STARTCOMPOSITION:
       PositionIme();
       break;
-    case WM_HOTKEY:
-      if (wp == kHotkeyCapture) OpenCapture();
-      return 0;
     case WM_TIMER:
       switch (wp) {
         case kTimerMinute: OnMinute(); break;
@@ -2388,7 +2315,6 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       if (fgHook_) UnhookWinEvent(fgHook_);
       mouseHook_ = nullptr;
       fgHook_ = nullptr;
-      UnregisterHotKey(hwnd_, kHotkeyCapture);
       PostQuitMessage(0);
       return 0;
   }

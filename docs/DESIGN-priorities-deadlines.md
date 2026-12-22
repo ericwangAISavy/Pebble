@@ -99,7 +99,7 @@ A small local date reader handles these words without the AI: today, tomorrow, w
 You can change anything in three ways, from quickest to fullest.
 
 1. **Point at a row**: a "⋯" button slides in at its right end and opens the task menu. Clicking the deadline chip opens just the deadline choices.
-2. **Right-click a row**, or press Shift+F10 or the Menu key on it, for the task menu: Priority, Deadline, Urgency (Automatic shows its reason), Move to, Edit details…, and Delete. Del deletes the focused task. Ctrl+Z undoes the last change.
+2. **Right-click a row**, or press the Menu key on it, for the task menu: Priority, Deadline, Urgency (Automatic shows its reason), Move to, Edit details…, and Delete. There are no shortcut keys; Undo is on the message each change shows.
 3. **Press Enter or double-click a row** to open **Task details** beside the list. (Built as a small window styled like Settings rather than a sheet inside the list: its native fields give typing, IME, screen readers and keyboard navigation for free.) It holds:
    - the title;
    - Priority: High, Medium, Low;
@@ -165,7 +165,7 @@ Existing tasks become Medium, Auto, with no deadline, so nothing changes for the
 - **One order, every view:** `place` is shared. A move shifts a task only as far as the drop needs.
 - **New tasks** go after the last task that outranks them, so your arrangement stays put.
 - **It lets go when it should:** once a task becomes more pressing than when you placed it (it turns urgent or overdue), it rises by itself. Setting its priority, urgency or deadline by hand also decides its lane again.
-- **Keyboard:** Alt+Up / Alt+Down. **Undo** covers every move. The task menu has "Sort everything automatically".
+- **From the task menu:** Move up / Move down. **Undo** covers every move. The task menu has "Sort everything automatically".
 - **Storage:** schema version 5 adds `place`, `lane` and `place_lane`; 0 means Pebble sorts the task.
 - **Check:** `Pebble.exe --drag --fixture=priorities --out=<folder>` uses its own pointer, and measures each frame.
 

@@ -1,4 +1,4 @@
-// Live self-test: drives the real window with real clicks/hotkeys and writes screen captures.
+// Live self-test: drives the real window with real clicks and writes screen captures.
 #include <dwmapi.h>
 #include <wincodec.h>
 
@@ -37,7 +37,7 @@ class SelfTest {
   const Hit* Find(Act act, int arg = -1);
   void Click(const Hit* h);
   void ClickScreen(POINT pt);
-  void Hotkey();
+  void AddTask();
   void Type(const std::wstring& s);
   void Key(WPARAM vk);
   bool DummyForeground() const { return GetForegroundWindow() == dummy_; }
@@ -119,14 +119,21 @@ int SelfTest::RunShots() {
   Check(pri != nullptr && pri->label == L"Priority: High", "every open task shows its priority icon",
         pri ? pri->label : L"");
   a_.ui_.hoverAct = Act::None;
-  // The number keys set the priority of the focused task, with Undo.
+  // No letter, number or Del key acts on a focused task; its priority comes from the menu.
   a_.ui_.focusAct = Act::Row, a_.ui_.focusArg = deck, a_.ui_.fieldFocused = false;
-  a_.OnKey('3');
+  const size_t had = a_.store_.tasks.size();
+  for (WPARAM vk : {WPARAM('1'), WPARAM('3'), WPARAM('Z'), WPARAM(VK_DELETE)}) Key(vk);
+  SendMessageW(a_.hwnd_, WM_CHAR, L'n', 1);
+  SendMessageW(a_.hwnd_, WM_SYSKEYDOWN, VK_UP, 0);
+  Check(a_.store_.tasks.size() == had && a_.store_.Find(deck)->priority == kHigh && !a_.store_.Find(deck)->place &&
+            !a_.ui_.fieldFocused,
+        "no shortcut key changes a focused task");
+  a_.SetPriority(deck, kLow);
   const Task* kt = a_.store_.Find(deck);
-  Check(kt && kt->priority == kLow && (kt->setBy & kSetPriority), "pressing 3 on a focused task makes it Low");
-  a_.OnKey('1');
+  Check(kt && kt->priority == kLow && (kt->setBy & kSetPriority), "choosing Low makes it Low");
+  a_.SetPriority(deck, kHigh);
   kt = a_.store_.Find(deck);
-  Check(kt && kt->priority == kHigh, "pressing 1 makes it High again");
+  Check(kt && kt->priority == kHigh, "choosing High makes it High again");
   a_.ui_.focusAct = Act::None;
   a_.Render();
   // Typed tags light up in the add field as they'll be read.
@@ -472,13 +479,13 @@ int SelfTest::RunDrag() {
   Pump(400);
   Check(ListText() == start, "Undo brings it back", ListText());
 
-  // Alt+Up / Alt+Down.
+  // Move up, from the task menu.
   a_.ui_.focusAct = Act::Row, a_.ui_.focusArg = deck;
   for (int i = 0; i < 9 && Lane(*a_.store_.Find(deck), a_.clock_->Now()) != 0; ++i) {  // up through Next, then out of it
-    SendMessageW(a_.hwnd_, WM_SYSKEYDOWN, VK_UP, 0);
+    a_.MoveRow(deck, -1);
     Pump(350);
   }
-  Check(Lane(*a_.store_.Find(deck), a_.clock_->Now()) == 0, "Alt+Up moves the focused task, into the next group at an end", ListText());
+  Check(Lane(*a_.store_.Find(deck), a_.clock_->Now()) == 0, "Move up moves the task, into the next group at an end", ListText());
   a_.UndoLast();
   a_.ui_.focusAct = Act::None;
 
@@ -617,24 +624,9 @@ void SelfTest::Click(const Hit* h) {
   ClickScreen(pt);
 }
 
-void SelfTest::Hotkey() {
-  // Presses the shortcut Windows actually granted, as real keyboard input.
-  std::vector<WORD> keys;
-  if (a_.hotkeyMods_ & MOD_CONTROL) keys.push_back(VK_CONTROL);
-  if (a_.hotkeyMods_ & MOD_SHIFT) keys.push_back(VK_SHIFT);
-  if (a_.hotkeyMods_ & MOD_ALT) keys.push_back(VK_MENU);
-  if (a_.hotkeyMods_ & MOD_WIN) keys.push_back(VK_LWIN);
-  keys.push_back(static_cast<WORD>(a_.hotkeyVk_));
-  std::vector<INPUT> in(keys.size() * 2);
-  const size_t n = keys.size();
-  for (size_t i = 0; i < n; ++i) {
-    in[i].type = INPUT_KEYBOARD;
-    in[i].ki.wVk = keys[i];
-    in[2 * n - 1 - i].type = INPUT_KEYBOARD;
-    in[2 * n - 1 - i].ki.wVk = keys[i];
-    in[2 * n - 1 - i].ki.dwFlags = KEYEVENTF_KEYUP;
-  }
-  if (a_.hotkeyOk_) SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
+// Opens the add field as the tray menu's "Add a task" does.
+void SelfTest::AddTask() {
+  a_.OpenCapture();
   Pump(250);
 }
 
@@ -725,8 +717,7 @@ int SelfTest::Run() {
   if (_wfopen_s(&log_, logPath.c_str(), L"w") != 0 || !log_) return 99;
   POINT cursor;
   GetCursorPos(&cursor);
-  fprintf(log_, "Pebble self-test  dpi-scale=%.2f  shortcut=%ls%s\n", a_.scale_, a_.ui_.shortcutLabel.c_str(),
-          a_.hotkeyOk_ ? "" : " (none free)");
+  fprintf(log_, "Pebble self-test  dpi-scale=%.2f\n", a_.scale_);
 
   Pump(300);
   Check(SpawnDummy(), "focus target window launched and foreground");
@@ -965,16 +956,11 @@ int SelfTest::Run() {
           std::to_wstring(a_.ui_.detach));
   }
 
-  // 6. Global shortcut -> capture -> Enter saves and returns focus.
+  // 6. "Add a task" -> capture -> Enter saves and returns focus.
   SetForegroundWindow(dummy_);
   Pump(150);
-  Hotkey();
-  if (a_.ui_.mode != Mode::Capture) {
-    Note(L"hotkey not delivered by SendInput; posting WM_HOTKEY instead");
-    SendMessageW(a_.hwnd_, WM_HOTKEY, 1, 0);
-    Pump(200);
-  }
-  Check(a_.ui_.mode == Mode::Capture && a_.ui_.fieldFocused, "shortcut opens capture with the field focused");
+  AddTask();
+  Check(a_.ui_.mode == Mode::Capture && a_.ui_.fieldFocused, "Add a task opens capture with the field focused");
   Check(GetForegroundWindow() == a_.hwnd_, "capture takes keyboard focus");
   Type(L"#work Review PR");
   Capture(L"07-capture");
@@ -991,8 +977,7 @@ int SelfTest::Run() {
 
   // Escape cancels.
   const size_t before = a_.store_.tasks.size();
-  Hotkey();
-  if (a_.ui_.mode != Mode::Capture) SendMessageW(a_.hwnd_, WM_HOTKEY, 1, 0), Pump(200);
+  AddTask();
   Type(L"never mind");
   Key(VK_ESCAPE);
   Check(a_.store_.tasks.size() == before && a_.ui_.edit.text.empty() && a_.db_.Count("captures") == 1,
@@ -1000,13 +985,11 @@ int SelfTest::Run() {
   Check(DummyForeground(), "Escape returns focus to the previous app");
 
   // Draft survives an outside click.
-  Hotkey();
-  if (a_.ui_.mode != Mode::Capture) SendMessageW(a_.hwnd_, WM_HOTKEY, 1, 0), Pump(200);
+  AddTask();
   Type(L"half a thought");
   ClickScreen(outside);
   Check(a_.ui_.mode == Mode::Capsule && a_.ui_.edit.text == L"half a thought", "draft preserved when collapsing");
-  Hotkey();
-  if (a_.ui_.mode != Mode::Capture) SendMessageW(a_.hwnd_, WM_HOTKEY, 1, 0), Pump(200);
+  AddTask();
   Check(a_.ui_.edit.text == L"half a thought", "draft restored on next capture");
   Key(VK_ESCAPE);
 
@@ -1014,8 +997,7 @@ int SelfTest::Run() {
   {
     a_.db_.Close();
     const size_t count = a_.store_.tasks.size();
-    Hotkey();
-    if (a_.ui_.mode != Mode::Capture) SendMessageW(a_.hwnd_, WM_HOTKEY, 1, 0), Pump(200);
+    AddTask();
     Type(L"disk is gone");
     Key(VK_RETURN);
     Check(a_.ui_.mode == Mode::Capsule && a_.ui_.flashError && a_.ui_.edit.text == L"disk is gone" &&
@@ -1024,8 +1006,7 @@ int SelfTest::Run() {
     Capture(L"08b-save-failed");
     Check(DummyForeground(), "failed save still returns focus");
     const bool reopened = a_.db_.Open(L":memory:") && a_.db_.ReplaceAll(a_.store_);
-    Hotkey();
-    if (a_.ui_.mode != Mode::Capture) SendMessageW(a_.hwnd_, WM_HOTKEY, 1, 0), Pump(200);
+    AddTask();
     Key(VK_RETURN);
     Check(reopened && TaskId(L"disk is gone") && a_.db_.Count("tasks") == static_cast<int64_t>(count + 1),
           "the kept draft saves once storage is back");
@@ -1054,8 +1035,7 @@ int SelfTest::Run() {
       const int64_t caps = a_.db_.Count("captures");
       SetForegroundWindow(dummy_);
       Pump(150);
-      Hotkey();
-      if (a_.ui_.mode != Mode::Capture) SendMessageW(a_.hwnd_, WM_HOTKEY, 1, 0), Pump(200);
+      AddTask();
       Type(L"eggs");
       Key(VK_RETURN);
       // The row exists from Enter on; the stand-in may already have answered, so either state is fine.
@@ -1079,8 +1059,7 @@ int SelfTest::Run() {
       SetEnvironmentVariableW(L"PEBBLE_FAKE_CLAUDE", L"auth");
       SetForegroundWindow(dummy_);
       Pump(150);
-      Hotkey();
-      if (a_.ui_.mode != Mode::Capture) SendMessageW(a_.hwnd_, WM_HOTKEY, 1, 0), Pump(200);
+      AddTask();
       Type(L"call the dentist");
       Key(VK_RETURN);
       waitSorted();
@@ -1248,9 +1227,8 @@ int SelfTest::Run() {
 
   // 8. Keyboard-only panel navigation.
   a_.Expand();
-  Hotkey();  // with the list open, the shortcut focuses its capture field
-  if (!a_.ui_.fieldFocused) SendMessageW(a_.hwnd_, WM_HOTKEY, 1, 0), Pump(200);
-  Check(a_.ui_.mode == Mode::Panel && a_.ui_.fieldFocused, "shortcut focuses the open list's field");
+  AddTask();  // with the list open, it focuses that list's capture field
+  Check(a_.ui_.mode == Mode::Panel && a_.ui_.fieldFocused, "Add a task focuses the open list's field");
   Key(VK_TAB);
   Key(VK_TAB);
   Check(a_.ui_.focusVisible && a_.ui_.focusAct == Act::ViewMenu, "Tab cycles from the field around to the first control");
@@ -1261,9 +1239,13 @@ int SelfTest::Run() {
   Key(VK_SPACE);
   Check(a_.store_.Find(focusedTask)->done, "Space completes the focused task");
   a_.SetTaskDone(focusedTask, false);
+  // No letter, number, Del or Ctrl shortcut does anything to the list.
+  const size_t had = a_.store_.tasks.size();
+  const int pri = a_.store_.Find(focusedTask)->priority;
   SendMessageW(a_.hwnd_, WM_CHAR, L'n', 1);
-  Check(a_.ui_.fieldFocused, "N focuses the capture field");
-  Key(VK_ESCAPE);
+  for (WPARAM vk : {WPARAM('1'), WPARAM('3'), WPARAM(VK_DELETE)}) Key(vk);
+  Check(!a_.ui_.fieldFocused && a_.store_.tasks.size() == had && a_.store_.Find(focusedTask)->priority == pri,
+        "no shortcut keys act on the list");
   Key(VK_ESCAPE);
   Check(a_.ui_.mode == Mode::Capsule, "Escape collapses the panel");
 

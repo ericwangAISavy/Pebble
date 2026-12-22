@@ -91,7 +91,6 @@ struct UiState {
   std::vector<std::pair<int, double>> recentDone;  // task id, Motion time it was completed: stays in place briefly
   int revealId = 0;
   RowDrag drag;
-  std::wstring shortcutLabel = L"Ctrl+Alt+Space";
 
   // Outputs of the last render.
   bool titleTruncated = false;
