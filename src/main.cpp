@@ -195,6 +195,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     else if (a == L"--frozen") opt.frozenClock = true;
     else if (a == L"--selftest") opt.selfTest = opt.preview = opt.frozenClock = true;
     else if (a == L"--shots") opt.selfTest = opt.shots = opt.preview = opt.frozenClock = true;
+    else if (a == L"--drag") opt.selfTest = opt.dragTest = opt.preview = opt.frozenClock = true;
     else if (a == L"--voice=fail") opt.voiceFail = true;
     else if (!Value(a, L"--fixture=").empty()) {
       opt.fixtureGiven = ParseFixture(Value(a, L"--fixture="), opt.fixture);

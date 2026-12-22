@@ -127,6 +127,15 @@ ALTER TABLE tasks ADD COLUMN ai_set INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 4;
 )sql";
 
+// Version 5: your own order (dragged rows): the position, the lane it is kept in, and the lane its rank
+// gave at the time. 0 everywhere means "Pebble sorts it", as before.
+const char* kMigrate5 = R"sql(
+ALTER TABLE tasks ADD COLUMN place INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN lane INTEGER NOT NULL DEFAULT 0 CHECK(lane BETWEEN 0 AND 3);
+ALTER TABLE tasks ADD COLUMN place_lane INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 5;
+)sql";
+
 // The local calendar day (days since 1970-01-01) of a UTC time in milliseconds.
 int64_t LocalDayOf(int64_t utcMs) {
   if (utcMs <= 0) return 0;
@@ -236,7 +245,7 @@ bool Db::Migrate() {
   }
   if (!Begin()) return false;
   if ((version == 0 && !Exec(kSchema)) || (version < 2 && !Exec(kMigrate2)) || (version < 3 && !Exec(kMigrate3)) ||
-      (version < 4 && !Exec(kMigrate4))) {
+      (version < 4 && !Exec(kMigrate4)) || (version < 5 && !Exec(kMigrate5))) {
     Rollback();
     return false;
   }
@@ -283,13 +292,14 @@ bool Db::ReplaceAll(const Store& s) {
   const int64_t now = UtcMs();
   Stmt task(db_,
             "INSERT INTO tasks(id, title, category_id, day, minute, done_day, position, created_utc, updated_utc, "
-            "start_day, due_day, due_minute, priority, urgency, set_by, ai_set) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            "start_day, due_day, due_minute, priority, urgency, set_by, ai_set, place, lane, place_lane) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   for (auto& t : s.tasks) {
     task.Int(1, t.id).Text(2, t.title).Int(3, t.category).IntOrNull(4, t.hasDay, t.day)
         .IntOrNull(5, t.hasTime, t.minute).IntOrNull(6, t.done, t.doneDay).Int(7, t.order).Int(8, now).Int(9, now)
         .IntOrNull(10, t.hasStart, t.startDay).IntOrNull(11, t.hasDue, t.dueDay).IntOrNull(12, t.hasDueTime, t.dueMinute)
-        .Int(13, t.priority).Int(14, t.urgency).Int(15, t.setBy).Int(16, t.aiSet);
+        .Int(13, t.priority).Int(14, t.urgency).Int(15, t.setBy).Int(16, t.aiSet).Int(17, t.place).Int(18, t.lane)
+        .Int(19, t.placeLane);
     if (!task.Run()) {
       Fail("write task");
       Rollback();
@@ -313,7 +323,7 @@ bool Db::Load(Store& s) {
   // The day each task was captured, in the local calendar (the default start of its period).
   Stmt t(db_,
          "SELECT id, title, category_id, day, minute, done_day, position, start_day, due_day, due_minute, priority, "
-         "urgency, set_by, ai_set, created_utc "
+         "urgency, set_by, ai_set, created_utc, place, lane, place_lane "
          "FROM tasks ORDER BY position, id");
   if (!t.Ok()) return Fail("read tasks");
   while ((rc = t.Step()) == SQLITE_ROW) {
@@ -339,6 +349,9 @@ bool Db::Load(Store& s) {
     k.setBy = static_cast<int>(t.ColInt(12));
     k.aiSet = static_cast<int>(t.ColInt(13));
     k.createdDay = LocalDayOf(t.ColInt(14));
+    k.place = static_cast<int>(t.ColInt(15));
+    k.lane = static_cast<int>(t.ColInt(16));
+    k.placeLane = static_cast<int>(t.ColInt(17));
     list.push_back(std::move(k));
   }
   if (rc != SQLITE_DONE) return Fail("read tasks");
@@ -489,16 +502,28 @@ bool Db::UpdateTask(const Task& t) {
   }
   Stmt up(db_,
           "UPDATE tasks SET title = ?, category_id = ?, day = ?, minute = ?, start_day = ?, due_day = ?, due_minute = ?, "
-          "priority = ?, urgency = ?, set_by = ?, ai_set = ?, updated_utc = ? WHERE id = ?");
+          "priority = ?, urgency = ?, set_by = ?, ai_set = ?, updated_utc = ?, place = ?, lane = ?, place_lane = ? "
+          "WHERE id = ?");
   up.Text(1, t.title).Int(2, t.category).IntOrNull(3, t.hasDay, t.day).IntOrNull(4, t.hasTime, t.minute)
       .IntOrNull(5, t.hasStart, t.startDay).IntOrNull(6, t.hasDue, t.dueDay).IntOrNull(7, t.hasDueTime, t.dueMinute)
-      .Int(8, t.priority).Int(9, t.urgency).Int(10, t.setBy).Int(11, t.aiSet).Int(12, UtcMs()).Int(13, t.id);
+      .Int(8, t.priority).Int(9, t.urgency).Int(10, t.setBy).Int(11, t.aiSet).Int(12, UtcMs())
+      .Int(13, t.place).Int(14, t.lane).Int(15, t.placeLane).Int(16, t.id);
   if (!up.Run()) return Fail("update task");
   if (sqlite3_changes(db_) != 1) {
     error_ = L"update task: no such task";
     return false;
   }
   return true;
+}
+
+bool Db::UpdateTasks(const std::vector<Task>& list) {
+  if (!Begin()) return false;
+  for (auto& t : list)
+    if (!UpdateTask(t)) {
+      Rollback();
+      return false;
+    }
+  return Commit();
 }
 
 bool Db::DeleteTask(int taskId) {
@@ -515,13 +540,13 @@ bool Db::DeleteTask(int taskId) {
 bool Db::RestoreTask(const Task& t) {
   Stmt ins(db_,
            "INSERT INTO tasks(id, title, category_id, day, minute, done_day, position, created_utc, updated_utc, "
-           "start_day, due_day, due_minute, priority, urgency, set_by, ai_set) "
-           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+           "start_day, due_day, due_minute, priority, urgency, set_by, ai_set, place, lane, place_lane) "
+           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   const int64_t now = UtcMs();
   ins.Int(1, t.id).Text(2, t.title).Int(3, t.category).IntOrNull(4, t.hasDay, t.day).IntOrNull(5, t.hasTime, t.minute)
       .IntOrNull(6, t.done, t.doneDay).Int(7, t.order).Int(8, now).Int(9, now).IntOrNull(10, t.hasStart, t.startDay)
       .IntOrNull(11, t.hasDue, t.dueDay).IntOrNull(12, t.hasDueTime, t.dueMinute).Int(13, t.priority)
-      .Int(14, t.urgency).Int(15, t.setBy).Int(16, t.aiSet);
+      .Int(14, t.urgency).Int(15, t.setBy).Int(16, t.aiSet).Int(17, t.place).Int(18, t.lane).Int(19, t.placeLane);
   if (!ins.Run()) return Fail("restore task");
   return true;
 }

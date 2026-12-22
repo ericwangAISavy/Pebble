@@ -23,8 +23,12 @@ class SelfTest {
   explicit SelfTest(App& a) : a_(a) {}
   int Run();
   int RunShots();
+  int RunDrag();
 
  private:
+  void PointerTo(float x, float y, bool move = true);
+  float RowY(int id);
+  std::wstring ListText();
   void Pump(int ms);
   void Check(bool ok, const char* name, const std::wstring& detail = L"");
   void Note(const std::wstring& s);
@@ -47,6 +51,7 @@ class SelfTest {
 };
 
 int RunSelfTest(App& app) { return SelfTest(app).Run(); }
+int RunDrag(App& app) { return SelfTest(app).RunDrag(); }
 int RunShots(App& app) { return SelfTest(app).RunShots(); }
 
 // Screenshots of the list for a fixture, driven directly (no clicks), so moving the mouse can't spoil it.
@@ -210,6 +215,17 @@ int SelfTest::RunShots() {
           a_.editor_.TitleText());
     a_.editor_.Close();
   }
+  // Marked urgent without a deadline: the row says so in words.
+  {
+    const int id = TaskId(L"Review prototype");
+    a_.EditTask(id, kSetUrgency, [](Task& x) { x.urgency = kUrgent; }, L"Marked urgent");
+    Pump(500);
+    Capture(L"p9b-urgent-chip", nullptr, 100);
+    const Hit* row = Find(Act::Row, id);
+    Check(row && row->label.find(L", urgent") != std::wstring::npos, "an urgent task without a deadline says so");
+    a_.UndoLast();
+    Pump(300);
+  }
   // The task menu, captured while it is open (a timer fires inside the menu's own loop).
   {
     static SelfTest* self = nullptr;
@@ -265,6 +281,240 @@ int SelfTest::RunShots() {
     }
     if (a_.settings_.hwnd()) DestroyWindow(a_.settings_.hwnd());
   }
+  fprintf(log_, "\n%d passed, %d failed\n", passes_, fails_);
+  fclose(log_);
+  return fails_;
+}
+
+// ---------- moving rows by hand ----------
+
+// Puts the test's pointer at a point of the surface (DIPs) and lets the app see it move there.
+void SelfTest::PointerTo(float x, float y, bool move) {
+  a_.testPt_ = {a_.visual_.l + std::lround(x * a_.scale_), a_.visual_.t + std::lround(y * a_.scale_)};
+  if (move) a_.OnMouseMove(a_.testPt_.x - a_.visual_.l + a_.padPx_, a_.testPt_.y - a_.visual_.t + a_.padPx_);
+}
+
+float SelfTest::RowY(int id) { return a_.motion_.Get(MKey("row.y", (static_cast<int64_t>(a_.ui_.tab) << 40) ^ id), -999.f); }
+
+std::wstring SelfTest::ListText() {
+  std::wstring out;
+  for (auto& g : BuildGroups(a_.store_, a_.clock_->Now(), a_.ui_.tab, 0, a_.ui_.groupBy)) {
+    out += (out.empty() ? L"" : L" | ") + g.title + L":";
+    for (auto* t : g.items) out += L" " + t->title.substr(0, t->title.find(L' ', 5));
+  }
+  return out;
+}
+
+int SelfTest::RunDrag() {
+  CreateDirectoryW(a_.opt_.outDir.c_str(), nullptr);
+  if (_wfopen_s(&log_, (a_.opt_.outDir + L"\\drag.log").c_str(), L"w") != 0 || !log_) return 99;
+  a_.motionInSelfTest_ = true;
+  a_.testPointer_ = true;
+  Pump(200);
+  a_.Expand();
+  Pump(700);
+  const std::wstring start = ListText();
+  Note(start);
+  auto down = [&](int id, Act act, float dx) {
+    const Hit* h = Find(act, id);
+    if (!h) return false;
+    const float x = act == Act::Row ? h->r.left + dx : (h->r.left + h->r.right) / 2, y = (h->r.top + h->r.bottom) / 2;
+    PointerTo(x, y, false);
+    a_.OnButtonDown(a_.testPt_.x - a_.visual_.l + a_.padPx_, a_.testPt_.y - a_.visual_.t + a_.padPx_);
+    return true;
+  };
+  auto up = [&] { a_.OnButtonUp(a_.testPt_.x - a_.visual_.l + a_.padPx_, a_.testPt_.y - a_.visual_.t + a_.padPx_); };
+  // Moves by dy over ms with an eased hand, sampling every frame: how far the held row strays from the
+  // pointer, the largest step any other row takes, and how long a frame takes to draw.
+  struct Trace { float stray = 0, step = 0; double worst = 0, sum = 0, gap = 0, ms = 0; int n = 0, all = 0; };
+  auto glide = [&](int id, float dy, int ms) {
+    Trace tr;
+    const POINT from = a_.testPt_;
+    const double t0 = a_.MotionNow();
+    const int f0 = a_.frames_;
+    double prev = t0;
+    std::vector<std::pair<int, float>> last;
+    const float grab0 = a_.ui_.drag.active && a_.ui_.drag.grabbed ? RowY(id) - a_.motion_.Get(MKey("scroll", static_cast<int64_t>(a_.ui_.tab) << 40), 0.f) - (from.y - a_.visual_.t) / a_.scale_ : NAN;
+    float off0 = grab0;
+    for (double t = 0; t < ms;) {
+      Pump(8);
+      t = a_.MotionNow() - t0;
+      const float k = SmoothStep(static_cast<float>(t / ms));
+      a_.testPt_ = {from.x, from.y + std::lround(dy * k * a_.scale_)};
+      const double r0 = a_.MotionNow();
+      a_.OnMouseMove(a_.testPt_.x - a_.visual_.l + a_.padPx_, a_.testPt_.y - a_.visual_.t + a_.padPx_);
+      const double ft = a_.MotionNow() - r0;
+      tr.worst = std::max(tr.worst, ft), tr.sum += ft, ++tr.n;
+      const float scrolled = a_.motion_.Get(MKey("scroll", static_cast<int64_t>(a_.ui_.tab) << 40), 0.f);
+      const float off = RowY(id) - scrolled - (a_.testPt_.y - a_.visual_.t) / a_.scale_;
+      if (std::isnan(off0) && a_.ui_.drag.active && a_.ui_.drag.grabbed) off0 = off;
+      if (!std::isnan(off0)) tr.stray = std::max(tr.stray, std::abs(off - off0));
+      const double since = std::max(1.0, r0 - prev);
+      tr.gap = std::max(tr.gap, r0 - prev), prev = r0;
+      std::vector<std::pair<int, float>> now;
+      for (auto& x : a_.store_.tasks)
+        if (const float y = RowY(x.id); x.id != id && y > -900) now.push_back({x.id, y});
+      for (auto& [i, y] : now)
+        for (auto& [j, z] : last)
+          if (i == j) tr.step = std::max(tr.step, std::abs(y - z) * static_cast<float>(16.0 / std::max(16.0, since)));
+      last = std::move(now);
+    }
+    tr.all = a_.frames_ - f0, tr.ms = a_.MotionNow() - t0;
+    return tr;
+  };
+  auto report = [&](const wchar_t* what, const Trace& t) {
+    wchar_t b[300];
+    swprintf_s(b, L"%s: strays %.2f, fastest neighbour %.1f per 16 ms, frame %.1f ms avg / %.1f worst, %d samples, %d frames in %.0f ms, longest gap %.0f ms", what, t.stray,
+               t.step, t.sum / std::max(1, t.n), t.worst, t.n, t.all, t.ms, t.gap);
+    Note(b);
+  };
+  const int coffee = TaskId(L"Buy coffee"), proto = TaskId(L"Review prototype"), james = TaskId(L"Call James"),
+            bill = TaskId(L"Pay electricity bill"), deck = TaskId(L"Finish the board deck");
+  auto cancelled = [&](const char* name) { Check(ListText() == start && !a_.editUndo_.armed, name, ListText()); };
+
+  // The grip on hover.
+  a_.ui_.hoverAct = Act::Row, a_.ui_.hoverArg = proto;
+  a_.Render();
+  Pump(250);
+  Capture(L"d1-grip", nullptr, 0);
+  a_.ui_.hoverAct = Act::None;
+
+  // Within a group: Buy coffee up over Call James and Review prototype, watched along the way.
+  const RectI home = a_.visual_;
+  Check(down(coffee, Act::Row, 120), "found the row to drag");
+  Trace tr = glide(coffee, -40, 260);
+  report(L"lift and one row up", tr);
+  Check(a_.ui_.drag.active && a_.ui_.drag.id == coffee, "a press that moves picks the row up");
+  Check(tr.stray < 1.5f, "the held row stays with the pointer");
+  Capture(L"d2-lifted", nullptr, 0);
+  tr = glide(coffee, -32, 260);
+  report(L"another row up", tr);
+  Check(tr.step < 14.f, "neighbours glide aside, never jump");
+  Check(a_.visual_.t == home.t && a_.visual_.H() == home.H(), "the list doesn't move or resize while you drag");
+  Pump(200);
+  const float before = RowY(coffee);
+  up();
+  const float atDrop = RowY(coffee);
+  Check(std::abs(atDrop - before) < 8.f, "let go, it starts from where it was");
+  Capture(L"d3-settling", nullptr, 40);
+  Pump(500);
+  Check(a_.ui_.drag.id == 0 && !a_.motion_.Animating(), "it settles and Pebble goes quiet");
+  Check(ListText() != start && a_.store_.Find(coffee)->priority == kLow, "the new order holds; priority unchanged", ListText());
+  Check(a_.ui_.flash.empty(), "a plain reorder says nothing");
+  Capture(L"d4-settled", nullptr, 0);
+  a_.UndoLast();
+  Pump(400);
+  Check(ListText() == start, "Undo puts the order back", ListText());
+  a_.ui_.flash.clear();
+  a_.editUndo_ = {};
+
+  // Esc and losing the mouse put it back; a press without moving is still a click.
+  down(coffee, Act::Row, 120);
+  glide(coffee, -60, 200);
+  a_.OnKey(VK_ESCAPE);
+  Pump(450);
+  up();
+  cancelled("Esc puts the row back");
+  down(coffee, Act::Row, 120);
+  glide(coffee, -60, 200);
+  ReleaseCapture();
+  Pump(450);
+  Check(!a_.ui_.drag.active, "losing the mouse ends the drag");
+  up();
+  cancelled("...and puts the row back");
+  down(coffee, Act::Row, 120);
+  up();
+  Check(!a_.ui_.drag.id, "a click doesn't pick a row up");
+  cancelled("...or move it");
+  down(coffee, Act::Check, 0);
+  glide(coffee, -30, 150);
+  const bool held = a_.ui_.drag.active;
+  a_.OnKey(VK_ESCAPE);
+  up();
+  Pump(400);
+  Check(held && !a_.store_.Find(coffee)->done, "dragging from the check circle moves the row, not ticks it");
+
+  // Across lanes: an overdue task from Now down into Later.
+  down(bill, Act::Row, 120);
+  const Hit* target = Find(Act::Row, proto);
+  tr = glide(bill, target ? (target->r.top + target->r.bottom) / 2 - (a_.testPt_.y - a_.visual_.t) / a_.scale_ : 150, 600);
+  report(L"across lanes", tr);
+  Check(tr.stray < 1.5f, "it stays with the pointer across groups");
+  Pump(150);
+  Capture(L"d5-across", nullptr, 0);
+  up();
+  Pump(500);
+  Check(Lane(*a_.store_.Find(bill), a_.clock_->Now()) == 2 && a_.store_.Find(bill)->hasDue, "dropped in Later, it stays in Later",
+        ListText());
+  Check(a_.ui_.flash == L"Moved to Later" && a_.ui_.flashUndo, "moving to another group says so, with Undo", a_.ui_.flash);
+  a_.UndoLast();
+  Pump(400);
+  Check(ListText() == start, "Undo brings it back", ListText());
+
+  // Alt+Up / Alt+Down.
+  a_.ui_.focusAct = Act::Row, a_.ui_.focusArg = deck;
+  SendMessageW(a_.hwnd_, WM_SYSKEYDOWN, VK_UP, 0);
+  Pump(350);
+  Check(Lane(*a_.store_.Find(deck), a_.clock_->Now()) == 0, "Alt+Up moves the focused task, into the next group at an end", ListText());
+  a_.UndoLast();
+  a_.ui_.focusAct = Act::None;
+
+  // By list: into another list.
+  a_.ui_.groupBy = GroupBy::List;
+  a_.Render();
+  Pump(500);
+  const int cat = a_.store_.Find(james)->category;
+  down(james, Act::Row, 120);
+  target = Find(Act::Row, proto);
+  if (target) glide(james, (target->r.top + target->r.bottom) / 2 - (a_.testPt_.y - a_.visual_.t) / a_.scale_, 500);
+  Pump(150);
+  Capture(L"d6-by-list", nullptr, 0);
+  up();
+  Pump(450);
+  Check(a_.store_.Find(james)->category != cat && a_.store_.Find(james)->hasTime, "dropped in another list, it joins that list", a_.ui_.flash);
+  a_.UndoLast();
+  a_.ui_.groupBy = GroupBy::Priority;
+  Pump(400);
+
+  // An empty lane opens when you drag past the end: leave only Now, then pull a task below it.
+  for (auto& t : a_.store_.tasks)
+    if (IsTodayScope(t, a_.clock_->Now()) && Lane(t, a_.clock_->Now()) != 0) t.hasDay = t.hasStart = false;
+  a_.Render();
+  Pump(700);
+  Note(ListText());
+  down(bill, Act::Row, 120);
+  glide(bill, 36 * 4, 500);
+  Pump(300);
+  Capture(L"d7-new-lane", nullptr, 0);
+  Check(a_.ui_.drag.lanes != 0 && a_.ui_.drag.group > 0, "dragging past the end opens the next lane");
+  up();
+  Pump(500);
+  Check(Lane(*a_.store_.Find(bill), a_.clock_->Now()) > 0, "...and it can be dropped there", ListText());
+
+  // A long list scrolls at its edge, with animations on and off.
+  LoadFixture(a_.store_, FixtureKind::Many, a_.clock_->Now().day);
+  a_.db_.ReplaceAll(a_.store_);
+  a_.ui_.tab = Tab::All;
+  for (const bool still : {false, true}) {
+    a_.ui_.reducedMotion = still;
+    a_.ui_.scroll = 0;
+    a_.Render();
+    Pump(700);
+    int first = 0;
+    for (auto& h : a_.hits_)
+      if (h.act == Act::Row && !first) first = h.arg;
+    down(first, Act::Row, 120);
+    glide(first, a_.ui_.viewH + 10, 500);
+    const float s0 = a_.ui_.scroll;
+    Pump(700);
+    Note(L"scrolled from " + std::to_wstring(s0) + L" to " + std::to_wstring(a_.ui_.scroll));
+    Check(a_.ui_.scroll > s0 + 60, still ? "it scrolls with animations off too" : "holding a row at the edge scrolls the list");
+    if (!still) Capture(L"d8-scrolling", nullptr, 0);
+    a_.OnKey(VK_ESCAPE);
+    up();
+    Pump(300);
+  }
+  a_.ui_.reducedMotion = false;
   fprintf(log_, "\n%d passed, %d failed\n", passes_, fails_);
   fclose(log_);
   return fails_;

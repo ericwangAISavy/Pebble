@@ -730,6 +730,112 @@ static void TestClaudeProcess() {
   CHECK(ParseJob::RunSync(L"eggs", {}, now, o).error == AiError::NotInstalled);
 }
 
+// Your own order: dragging within and across groups, new arrivals, and letting go when things get urgent.
+static void TestReorder() {
+  const LocalTime now = PreviewStart();
+  Store s;
+  const int work = s.AddCategory(L"Work", 1), home = s.AddCategory(L"Home", 2);
+  auto add = [&](const wchar_t* title, int pri, int cat) {
+    Task& t = s.Add(title, cat);
+    t.hasDay = true, t.day = now.day, t.priority = pri, t.createdDay = now.day;
+    return t.id;
+  };
+  const int a = add(L"A", kMedium, work), b = add(L"B", kMedium, home), c = add(L"C", kMedium, work),
+            h = add(L"H", kHigh, work);
+  auto names = [&](Tab tab, GroupBy by) {
+    std::wstring out;
+    for (auto& g : BuildGroups(s, now, tab, 0, by)) {
+      out += g.title + L":";
+      for (auto* t : g.items) out += t->title;
+      out += L" ";
+    }
+    return out;
+  };
+  auto move = [&](Tab tab, GroupBy by, int id, int64_t group, std::vector<int> order) {
+    const auto plan = PlanMove(s, now, {id, tab, by, group, std::move(order)});
+    for (auto& t : plan) *s.Find(t.id) = t;
+    return plan.size();
+  };
+  const GroupBy P = GroupBy::Priority, L = GroupBy::List;
+  CHECK(names(Tab::Today, P) == L"Next:H Later:ABC ");
+  CHECK(move(Tab::Today, P, b, 2, {a, b, c}) == 0);  // dropped where it was: nothing is saved or frozen
+  CHECK(s.Find(a)->place == 0);
+  CHECK(move(Tab::Today, P, c, 2, {c, a, b}) == 3);
+  CHECK(names(Tab::Today, P) == L"Next:H Later:CAB ");
+  CHECK(names(Tab::Today, L) == L"Work:HCA Home:B ");  // one order, every view; H still ranks first
+  // Into another lane: it stays there and keeps its own priority.
+  CHECK(move(Tab::Today, P, b, 0, {b}) > 0);
+  CHECK(names(Tab::Today, P) == L"Now:B Next:H Later:CA " && s.Find(b)->priority == kMedium);
+  CHECK(CapsuleTask(s, now)->id == b);  // what you put in Now is what the capsule shows
+  // Into another list.
+  CHECK(move(Tab::Today, L, c, home, {c, b}) > 0);
+  CHECK(s.Find(c)->category == home && (s.Find(c)->setBy & kSetCategory));
+  CHECK(names(Tab::Today, L) == L"Work:HA Home:CB ");
+  CHECK(names(Tab::Today, P).find(L"Now:B") == 0);  // and its lane is untouched
+  // New tasks find their place by rank and don't disturb yours: a Low one goes last.
+  const int low = add(L"l", kLow, work), m = add(L"M", kMedium, work);
+  CHECK(names(Tab::Today, P) == L"Now:B Next:H Later:CAMl ");
+  // Put High in Later, then its deadline comes: the placement lets go and it rises by itself.
+  CHECK(move(Tab::Today, P, h, 2, {c, h, a, m, low}) > 0);
+  CHECK(names(Tab::Today, P) == L"Now:B Later:CHAMl ");
+  s.Find(h)->hasDue = true, s.Find(h)->dueDay = now.day;
+  CHECK(names(Tab::Today, P) == L"Now:HB Later:CAMl ");
+  CHECK(!Placed(*s.Find(h), now));
+  // Setting a priority by hand decides the lane again; one that keeps the lane keeps the place.
+  Task e = *s.Find(b);
+  e.priority = kHigh;
+  EditKeepsPlace(e, *s.Find(b), now);
+  CHECK(e.lane == 0 && e.place == 0 && Lane(e, now) == 1);
+  e = *s.Find(c);
+  e.priority = kLow;
+  EditKeepsPlace(e, *s.Find(c), now);
+  CHECK(e.place == s.Find(c)->place && Lane(e, now) == 2);
+  // Steps: within a lane, then across, into an empty lane, and stopping at the ends.
+  RowMove st{0, Tab::Today, P};
+  CHECK(StepMove(s, now, a, -1, st) && st.group == 2 && st.order == (std::vector<int>{a, c, m, low}));
+  CHECK(StepMove(s, now, c, -1, st) && st.group == 1 && st.order == (std::vector<int>{c}));
+  CHECK(!StepMove(s, now, h, -1, st) && !StepMove(s, now, low, +1, st));
+  // Upcoming: another day takes the task there; its deadline stays.
+  Store u;
+  auto day = [&](const wchar_t* title, int64_t d) {
+    Task& t = u.Add(title, kInboxId);
+    t.hasDay = true, t.day = d, t.createdDay = now.day;
+    return t.id;
+  };
+  const int x = day(L"X", now.day + 5), y = day(L"Y", now.day + 6);
+  u.Find(x)->hasDue = true, u.Find(x)->dueDay = now.day + 20;
+  const auto plan = PlanMove(u, now, {x, Tab::Upcoming, P, now.day + 6, {y, x}});
+  CHECK(plan.size() == 2);
+  for (auto& t : plan) *u.Find(t.id) = t;
+  CHECK(u.Find(x)->day == now.day + 6 && u.Find(x)->dueDay == now.day + 20 && u.Find(y)->day == now.day + 6);
+  const auto g = BuildGroups(u, now, Tab::Upcoming, 0, P);
+  CHECK(g.size() == 1 && g[0].items[0]->id == y && g[0].items[1]->id == x);
+  // Saved together, and still there after reopening.
+  const std::wstring path = TempDbPath(L"order");
+  RemoveDb(path);
+  {
+    Db db;
+    CHECK(db.Open(path) && db.ReplaceAll(s));
+    Task t1 = *s.Find(c), t2 = *s.Find(a);
+    std::swap(t1.place, t2.place);
+    Task bad = t2;
+    bad.id = 9999;
+    CHECK(!db.UpdateTasks({t1, bad}));  // all or none
+    Store r;
+    CHECK(db.Load(r) && r.Find(c)->place == s.Find(c)->place);
+    CHECK(db.UpdateTasks({t1, t2}));
+  }
+  {
+    Db db;
+    Store r;
+    CHECK(db.Open(path) && db.Load(r) && r.Find(c)->place == s.Find(a)->place && r.Find(b)->lane == 1);
+    CHECK(db.DeleteTask(b) && db.RestoreTask(*r.Find(b)));
+    Store r2;
+    CHECK(db.Load(r2) && r2.Find(b)->lane == 1 && r2.Find(b)->place == r.Find(b)->place);
+  }
+  RemoveDb(path);
+}
+
 static void TestUndoAndMigration() {
   const std::wstring path = TempDbPath(L"undo");
   RemoveDb(path);
@@ -763,7 +869,8 @@ static void TestUndoAndMigration() {
                        "ALTER TABLE tasks DROP COLUMN due_minute; ALTER TABLE tasks DROP COLUMN due_day; "
                        "ALTER TABLE tasks DROP COLUMN start_day; ALTER TABLE tasks DROP COLUMN priority; "
                        "ALTER TABLE tasks DROP COLUMN urgency; ALTER TABLE tasks DROP COLUMN set_by; "
-                       "ALTER TABLE tasks DROP COLUMN ai_set; PRAGMA user_version = 1;",
+                       "ALTER TABLE tasks DROP COLUMN ai_set; ALTER TABLE tasks DROP COLUMN place; "
+                       "ALTER TABLE tasks DROP COLUMN lane; ALTER TABLE tasks DROP COLUMN place_lane; PRAGMA user_version = 1;",
                        nullptr, nullptr, nullptr) == SQLITE_OK);
     sqlite3_close(raw);
     Db db;
@@ -1199,6 +1306,7 @@ int wmain(int argc, wchar_t** argv) {
   TestJsonAndDeepgram();
   TestClaudeParsing();
   TestFindClaudeApp();
+  TestReorder();
   TestClaudeProcess();
   TestUndoAndMigration();
   TestMotion();

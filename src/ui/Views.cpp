@@ -17,6 +17,8 @@ using namespace theme;
 namespace {
 
 constexpr float kRowH = 36, kHeaderH = 26, kGroupGap = 8, kDoneH = 40;
+// The list's columns: the check's left edge sits under the "T" of Today, then priority, then the title.
+constexpr float kCheckX = 28, kCheckR = 8, kPriorityX = 50.5f, kTitleX = 67;
 constexpr float kListTop = 46;    // the list starts below "Today ⌄"
 constexpr float kFootH = 72;      // the add-task field and its padding
 constexpr float kMinListH = 96;   // room for the view menu and the empty state
@@ -661,10 +663,10 @@ std::wstring RowTimeLabel(const Task& t, const LocalTime& now, Tab tab) {
 void DrawPriorityIcon(Gfx& g, float cx, float cy, int priority, float alpha, float lift = 0) {
   const int level = priority == kHigh ? 3 : priority == kLow ? 1 : 2;
   const uint32_t on = priority == kHigh ? HighCol : priority == kMedium ? TextPrimary : TextSecondary;
-  const float bw = 3.4f, gap = 1.8f, base = cy + 6.5f;
+  const float bw = 3.f, gap = 1.7f, base = cy + 5.5f;
   const float x0 = cx - (3 * bw + 2 * gap) / 2;
   for (int i = 0; i < 3; ++i) {
-    const float h = 5.f + 3.5f * i, x = x0 + i * (bw + gap);
+    const float h = 4.5f + 3.2f * i, x = x0 + i * (bw + gap);
     const bool lit = i < level;
     g.FillRR(R(x, base - h, x + bw, base), 1.2f, lit ? on : TextSecondary,
              alpha * (lit ? (priority == kMedium ? 0.8f : 1.f) : 0.26f + 0.12f * lift));
@@ -673,7 +675,7 @@ void DrawPriorityIcon(Gfx& g, float cx, float cy, int priority, float alpha, flo
 
 // done: drawn as completed. completing: 0..1 progress of the check filling in for a row just ticked.
 void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float clipBottom, bool done, float alpha,
-             float completing = 1.f, bool interactive = true, bool current = false) {
+             float completing = 1.f, bool interactive = true, bool current = false, bool held = false) {
   Gfx& g = c.g;
   if (alpha < 0.01f) return;
   const D2D1_RECT_F row = R(8, y + 1, W - 8, y + kRowH - 1);
@@ -682,20 +684,15 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
   const bool hov = Hovered(c, Act::Row, t.id) || Hovered(c, Act::Check, t.id) || Hovered(c, Act::RowMore, t.id) ||
                    Hovered(c, Act::RowDue, t.id) || Hovered(c, Act::RowPriority, t.id);
   const float hv = c.m.Fade(MKey("hov.row", t.id), hov, motion::Hover);
-  // The current task: a soft cyan wash with a bar at its start; it moves smoothly when "now" changes.
+  // The capsule's task carries a slightly heavier title, nothing more: the capsule already names it.
+  // Urgency is told in words (the Now group, the deadline chip), so the row's edge stays clear.
   const float cur = c.m.Fade(MKey("row.cur", t.id), current && !done, motion::Fade);
-  if (cur > 0.01f) {
-    g.FillRR(row, 9, Cyan, 0.10f * cur);
-    g.StrokeRR(row, 9, Cyan, 0.22f * cur, 1.f);
-  }
-  // The bar at the row's start: warm when urgent (coral once overdue), cyan for the current task.
   const bool urgent = !done && IsUrgent(t, c.now);
-  const float ug = c.m.Fade(MKey("row.urg", t.id), urgent, motion::Fade);
-  const float barA = std::max(cur, ug);
-  if (barA > 0.01f) {
-    const uint32_t barCol = ug > 0.01f ? (IsPastDue(t, c.now) ? Overdue : UrgentCol) : Cyan;
-    g.FillRR(R(row.left + 3, cy - 9, row.left + 6, cy + 9), 1.5f, barCol, barA);
-  }
+  // Pointing at a row brings in a grip: it can be picked up and moved.
+  const float grip = done ? 0.f : c.m.Fade(MKey("row.grip", t.id), (hov && interactive) || held, motion::Hover);
+  if (grip > 0.01f)
+    for (int i = 0; i < 6; ++i)
+      g.FillCircle(row.left + 3.5f + 4.f * (i % 2), cy + 4.f * (i / 2 - 1), 1.1f, TextSecondary, 0.85f * grip);
   if (hv > 0.01f) g.FillRR(row, 9, White, 0.045f * hv);
   if (Focused(c, Act::Row, t.id)) FocusRing(c, row, 9);
 
@@ -703,22 +700,23 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
   if (done) {
     // The fill grows out of the ring when a task is ticked.
     const float f = SmoothStep(completing);
-    g.StrokeCircle(30, cy, 10, TextSecondary, 0.85f * (1 - f), 1.6f);
-    g.FillCircle(30, cy, 10 * (0.55f + 0.45f * f), Cyan, 0.85f * f);
-    IconCheck(g, 30, cy, 10.5f, OnAccent, f, 1.9f);
+    g.StrokeCircle(kCheckX, cy, kCheckR, TextSecondary, 0.7f * (1 - f), 1.4f);
+    g.FillCircle(kCheckX, cy, kCheckR * (0.55f + 0.45f * f), Cyan, 0.85f * f);
+    IconCheck(g, kCheckX, cy, 8.5f, OnAccent, f, 1.7f);
   } else {
-    const uint32_t ring = ch > 0.5f || cur > 0.5f ? Cyan : TextSecondary;
-    g.StrokeCircle(30, cy, 10, ring, 0.85f + 0.15f * std::max(ch, cur), 1.6f);
-    if (ch > 0.01f) IconCheck(g, 30, cy, 9.5f, Cyan, 0.75f * ch, 1.6f);
+    // Quiet until pointed at; then it fills softly and shows the check it would leave.
+    if (ch > 0.01f) g.FillCircle(kCheckX, cy, kCheckR, Cyan, 0.14f * ch);
+    g.StrokeCircle(kCheckX, cy, kCheckR, ch > 0.5f ? Cyan : TextSecondary, 0.7f + 0.3f * ch, 1.4f);
+    if (ch > 0.01f) IconCheck(g, kCheckX, cy, 8.f, Cyan, 0.9f * ch, 1.5f);
   }
   // The priority icon sits between the check and the title, on every open task.
-  const float pIconX = 58;
+  const float pIconX = kPriorityX;
   if (!done) {
     const float ph = c.m.Fade(MKey("hov.pri", t.id), Hovered(c, Act::RowPriority, t.id), motion::Hover);
     if (ph > 0.01f) g.FillRR(R(pIconX - 10, cy - 10, pIconX + 10, cy + 10), 5, White, 0.08f * ph);
     DrawPriorityIcon(g, pIconX, cy, t.priority, 1.f, ph);
   }
-  const float titleX = 76.f;  // the same for done rows, so a ticked title doesn't jump
+  const float titleX = kTitleX;  // the same for done rows, so a ticked title doesn't jump
 
   // Pointing at a row (or focusing it) brings in its "..." button; the chip and time make room for it.
   const bool showMore = interactive && !done && (hov || Focused(c, Act::Row, t.id));
@@ -735,6 +733,14 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
     const float chov = c.m.Fade(MKey("hov.chip", t.id), Hovered(c, Act::RowDue, t.id), motion::Hover);
     g.FillRR(cr, 10, col, (col == TextSecondary ? 0.10f : 0.16f) + 0.08f * chov);
     g.Text(due, Font::Tiny, cr, col == TextSecondary ? TextSecondary : col, 1.f, DWRITE_TEXT_ALIGNMENT_CENTER);
+    rightX -= w + 8;
+  }
+  // Marked urgent with no deadline: nothing else on the row would say so.
+  if (due.empty() && urgent) {
+    const float w = g.TextWidth(L"Urgent", Font::Tiny) + 14;
+    const D2D1_RECT_F cr = R(rightX - w, cy - 10, rightX, cy + 10);
+    g.FillRR(cr, 10, UrgentCol, 0.16f);
+    g.Text(L"Urgent", Font::Tiny, cr, UrgentCol, 1.f, DWRITE_TEXT_ALIGNMENT_CENTER);
     rightX -= w + 8;
   }
   const std::wstring time = done ? L"" : RowTimeLabel(t, c.now, c.ui.tab);
@@ -802,9 +808,10 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
     const std::wstring pri = t.priority == kHigh ? L"High" : t.priority == kLow ? L"Low" : L"Medium";
     if (!done) name += L", " + pri + L" priority";
     if (urgent) name += L", urgent";
+    if (current) name += L", shown in the capsule";
     if (!due.empty()) name += L", " + due;
     AddHit(c, R(row.left, top, row.right, bot), Act::Row, t.id, true, name);
-    AddHit(c, R(14, top, 46, bot), Act::Check, t.id, false, (done ? L"Mark not done: " : L"Complete ") + t.title);
+    AddHit(c, R(12, top, pIconX - 11, bot), Act::Check, t.id, false, (done ? L"Mark not done: " : L"Complete ") + t.title);
     if (!done) AddHit(c, R(pIconX - 11, std::max(cy - 13, top), pIconX + 11, std::min(cy + 13, bot)), Act::RowPriority,
                       t.id, false, L"Priority: " + pri);
     if (!due.empty() && chipR.bottom > top && chipR.top < bot)
@@ -832,12 +839,15 @@ struct ListModel {
   float contentH = 0;
   float revealY = -1;
   int left = 0;
+  const Task* dragged = nullptr;  // the row held: out of its group, with a gap where it would land
   double HeldSince(int id) const {
     for (auto& h : holding)
       if (h.first == id) return h.second;
     return -1;
   }
 };
+
+bool LanesShown(const UiState& ui) { return ui.tab != Tab::Upcoming && ui.groupBy == GroupBy::Priority; }
 
 void BuildList(ViewCtx& c, ListModel& L) {
   const double nowMs = c.m.Now();
@@ -854,6 +864,21 @@ void BuildList(ViewCtx& c, ListModel& L) {
     L.useHeld = true;
   }
   L.groups = BuildGroups(*src, c.now, c.ui.tab, 0, c.ui.groupBy);
+  if (RowDrag& d = c.ui.drag; d.active) {
+    for (auto& gr : L.groups)
+      for (size_t i = 0; i < gr.items.size() && !L.dragged; ++i)
+        if (gr.items[i]->id == d.id) {
+          L.dragged = gr.items[i];
+          gr.items.erase(gr.items.begin() + i);  // an emptied group keeps its header, so it can go back
+          if (!d.slotted) d.group = d.fromGroup = gr.key, d.index = static_cast<int>(i), d.slotted = true;
+        }
+    if (L.dragged && LanesShown(c.ui))
+      for (int k = 0; k < 3; ++k) {
+        auto at = std::find_if(L.groups.begin(), L.groups.end(), [&](const Group& x) { return x.key >= k; });
+        if ((d.lanes >> k & 1) && (at == L.groups.end() || at->key != k))
+          L.groups.insert(at, Group{kLaneNames[k], 0, {}, k});
+      }
+  }
   L.done = Completed(c.store, c.now, c.ui.tab);
   if (!L.holding.empty())
     L.done.erase(std::remove_if(L.done.begin(), L.done.end(), [&](const Task* t) { return L.HeldSince(t->id) >= 0; }),
@@ -880,7 +905,67 @@ void BuildList(ViewCtx& c, ListModel& L) {
     y += 6 + kDoneH;
     if (c.ui.completedOpen) y += kRowH * L.done.size();
   }
+  if (L.dragged) y += kRowH, ++L.left;
   L.contentH = y + 6;
+}
+
+// Where the held row would land: the slot nearest to it, measured on the list as it reads without it,
+// so rows gliding aside never move the target. It sticks to its slot a little, so a hand resting on a
+// boundary doesn't make rows flicker. Past either end, the next empty lane opens up.
+void FindSlot(ViewCtx& c, ListModel& L, float dragTop) {
+  RowDrag& d = c.ui.drag;
+  float y = 2, best = 1e9f, cur = 1e9f, firstY = 0, lastY = 0;
+  int64_t bestGroup = d.group;
+  int bestIndex = d.index;
+  bool first = true;
+  for (auto& gr : L.groups) {
+    if (L.headers) y += kHeaderH + (first ? 0 : kGroupGap);
+    if (first) firstY = y;
+    first = false;
+    for (int i = 0; i <= static_cast<int>(gr.items.size()); ++i) {
+      const float dist = std::abs(dragTop - y);
+      if (gr.key == d.group && i == d.index) cur = dist;
+      if (dist < best) best = dist, bestGroup = gr.key, bestIndex = i;
+      lastY = y;
+      if (i < static_cast<int>(gr.items.size())) y += kRowH;
+    }
+  }
+  if (best + 5.f < cur) d.group = bestGroup, d.index = bestIndex;
+  if (LanesShown(c.ui) && !L.groups.empty()) {
+    const int64_t top = L.groups.front().key, bottom = L.groups.back().key;
+    int open = -1;
+    if (top > 0 && dragTop < firstY - kHeaderH - 4) open = static_cast<int>(top) - 1;
+    else if (bottom < 2 && dragTop > lastY + kRowH * 0.65f) open = static_cast<int>(bottom) + 1;
+    if (open >= 0 && !(d.lanes >> open & 1)) {
+      d.lanes |= 1 << open;
+      d.again = true;  // it appears from the next frame
+      c.m.KeepAlive();
+    }
+  }
+  d.order.clear();
+  for (auto& gr : L.groups)
+    if (gr.key == d.group) {
+      for (auto* t : gr.items) d.order.push_back(t->id);
+      d.order.insert(d.order.begin() + std::min<size_t>(d.index, d.order.size()), d.id);
+      d.groupName = gr.title;
+    }
+}
+
+// Holding a row near the top or bottom scrolls the list: gently at first, faster further out. Only once
+// the row has been moved that way, so picking up the last row never scrolls by itself.
+void ScrollAtEdges(ViewCtx& c, float ptrY, float moved, float top, float bottom) {
+  RowDrag& d = c.ui.drag;
+  const double now = c.m.Now();
+  const float dt = d.lastMs > 0 ? static_cast<float>(std::min(now - d.lastMs, 50.0) / 1000.0) : 0.f;
+  d.lastMs = now;
+  const float zone = 30.f, reach = 60.f, room = c.ui.contentH - c.ui.viewH;
+  float v = 0;
+  if (moved < -8 && ptrY < top + zone && c.ui.scroll > 0) v = -std::min((top + zone - ptrY) / reach, 1.f);
+  if (moved > 8 && ptrY > bottom - zone && c.ui.scroll < room) v = std::min((ptrY - bottom + zone) / reach, 1.f);
+  if (v == 0) return;
+  c.ui.scroll += (v < 0 ? -1.f : 1.f) * (40.f + 520.f * v * v) * dt;
+  d.again = true;
+  c.m.KeepAlive();
 }
 
 float PanelContentH(const ListModel& L, float room) {
@@ -897,7 +982,7 @@ void DrawViewMenu(ViewCtx& c, float W) {
   if (ma < 0.01f) return;
   const float itemH = 34;
   const float top = 40 - 6 * (1 - ma);
-  const float tipsH = 46;  // the keyboard tips at the bottom
+  const float tipsH = 64;  // the keyboard tips at the bottom
   const D2D1_RECT_F mr = R(12, top, 12 + 236, top + 8 + 3 * itemH + 9 + 2 * itemH + 9 + itemH + 9 + tipsH);
   if (ui.menuOpen) AddHit(c, R(0, 0, W, 10000), Act::List, 0, false);  // a click elsewhere just closes it
   g.PushLayer(R(0, 0, W, mr.bottom + 20), ma);
@@ -956,6 +1041,7 @@ void DrawViewMenu(ViewCtx& c, float W) {
   };
   tip(y, {{L"1 2 3", L"priority"}, {L"Space", L"done"}});
   tip(y + 18, {{L"Enter", L"details"}, {L"Del", L"delete"}});
+  tip(y + 36, {{L"Alt+\u2191\u2193", L"or drag to reorder"}});
   g.PopLayer();
 }
 
@@ -1003,6 +1089,9 @@ void DrawPanel(ViewCtx& c, D2D1_SIZE_F size) {
     if (L.revealY + kRowH > ui.scroll + ui.viewH) ui.scroll = L.revealY + kRowH - ui.viewH;
     ui.revealId = 0;
   }
+  RowDrag& drag = ui.drag;
+  drag.again = false;
+  if (L.dragged) ScrollAtEdges(c, drag.ptrY, drag.ptrY - drag.startY, listTop, listBottom);
   ui.scroll = std::clamp(ui.scroll, 0.f, std::max(0.f, ui.contentH - ui.viewH));
   const int64_t tabBits = static_cast<int64_t>(ui.tab) << 40;
   const MotionKey scrollKey = MKey("scroll", tabBits);
@@ -1022,6 +1111,36 @@ void DrawPanel(ViewCtx& c, D2D1_SIZE_F size) {
   const Task* curTask = CurrentTask(c);
   const int currentId = curTask ? curTask->id : -1;
   float slot = 2;  // content position of the next row, with folding rows counted at their current height
+  // The held row follows the pointer exactly up and down, and gives only a little sideways. Let go, it
+  // glides from there to its slot, still on top until it has settled.
+  const float lift = c.m.Fade(MKey("drag.lift"), drag.active, drag.active ? 150.f : motion::Layout * 1.1f);
+  const Task* held = L.dragged;
+  float heldY = 0, heldX = 0;
+  if (L.dragged) {
+    const MotionKey yk = MKey("row.y", tabBits ^ drag.id);
+    if (!drag.grabbed) {
+      drag.grab = drag.ptrY - (base + c.m.Get(yk, drag.ptrY - base - kRowH / 2));
+      drag.grabbed = true;
+    }
+    heldY = std::clamp(drag.ptrY - drag.grab, listTop - 12, listBottom - kRowH + 12);
+    heldX = 12 * std::tanh((drag.ptrX - drag.startX) / 140.f);
+    FindSlot(c, L, drag.ptrY - drag.grab - base);
+    c.m.Set(yk, heldY - base);
+    c.m.Set(MKey("drag.x"), heldX);
+    c.m.Set(MKey("row.h", tabBits ^ drag.id), 1.f);
+  } else if (drag.id) {
+    heldX = c.m.Spring(MKey("drag.x"), 0.f, motion::Layout, 0.f);
+    if (lift < 0.01f) drag.id = 0;
+  }
+  // The gap it would fill, faintly marked; it glides along with the rows that make way.
+  auto gap = [&](const Group& gr, int i) {
+    if (!L.dragged || gr.key != drag.group || i != drag.index) return;
+    const float gy = base + c.m.Spring(MKey("drag.gap"), slot, motion::Layout);
+    const D2D1_RECT_F r = R(10, gy + 3, W - 10, gy + kRowH - 3);
+    g.FillRR(r, 8, Accent, 0.07f * lift);
+    g.StrokeRR(R(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 7.5f, Accent, 0.22f * lift, 1.f);
+    slot += kRowH;
+  };
   auto place = [&](MotionKey key, float target) { return c.m.Spring(key, target, motion::Layout, target); };
   auto visible = [&](float ly) { return ly + kRowH > listTop - kRowH && ly < listBottom + kRowH; };
   bool first = true;
@@ -1037,16 +1156,19 @@ void DrawPanel(ViewCtx& c, D2D1_SIZE_F size) {
         else if (gr.title == L"Next") mark = col = HighCol;
         else mark = TextTertiary;
       }
-      g.FillCircle(25, hy + kHeaderH / 2 + 1, 3.5f, mark, ha);
-      g.Text(gr.title, Font::SmallSemi, R(36, hy + 1, W - 20, hy + kHeaderH + 1), col, ha);
+      g.FillCircle(kCheckX, hy + kHeaderH / 2 + 1, 3.f, mark, ha);
+      g.Text(gr.title, Font::SmallSemi, R(kPriorityX - 6.5f, hy + 1, W - 20, hy + kHeaderH + 1), col, ha);
       // How many are in the group, quietly after its name.
       const float tw = g.TextWidth(gr.title, Font::SmallSemi);
-      g.Text(std::to_wstring(gr.items.size()), Font::Small, R(36 + tw + 7, hy + 1, W - 20, hy + kHeaderH + 1),
+      const size_t n = gr.items.size() + (L.dragged && gr.key == drag.group ? 1 : 0);  // as it would be if dropped
+      g.Text(std::to_wstring(n), Font::Small, R(kPriorityX - 6.5f + tw + 7, hy + 1, W - 20, hy + kHeaderH + 1),
              TextTertiary, ha);
       slot += kHeaderH;
     }
     first = false;
+    int at = 0;
     for (auto* t : gr.items) {
+      gap(gr, at++);
       const double t0 = L.HeldSince(t->id);
       const MotionKey hk = MKey("row.h", tabBits ^ t->id);
       float hf;
@@ -1058,11 +1180,13 @@ void DrawPanel(ViewCtx& c, D2D1_SIZE_F size) {
         hf = c.m.Spring(hk, 1.f, motion::Layout, fresh);
       }
       const float ly = base + place(MKey("row.y", tabBits ^ t->id), slot);
-      if (visible(ly))
+      if (drag.id == t->id && t0 < 0) held = t, heldY = ly;  // settling: drawn last, on top
+      else if (visible(ly))
         DrawRow(c, *t, ly, W, listTop, listBottom, t0 >= 0, hf * hf, std::min(1.f, completing), t0 < 0,
                 currentId == t->id);
       slot += kRowH * hf;
     }
+    gap(gr, at);
   }
   if (!ui.glideSeen) ui.glideId = -1;  // nothing revealed this frame: the next hover starts afresh
   if (!L.done.empty()) {
@@ -1073,11 +1197,11 @@ void DrawPanel(ViewCtx& c, D2D1_SIZE_F size) {
     const float hov = c.m.Fade(MKey("hov.done"), Hovered(c, Act::ToggleCompleted), motion::Hover);
     if (hov > 0.01f) g.FillRR(hr, 9, White, 0.045f * hov);
     if (Focused(c, Act::ToggleCompleted)) FocusRing(c, hr, 9);
-    IconCheck(g, 30, ry + kDoneH / 2, 12, TextSecondary, 1.f, 1.6f);
+    IconCheck(g, kCheckX, ry + kDoneH / 2, 11, TextSecondary, 1.f, 1.6f);
     const std::wstring label = std::to_wstring(L.done.size()) + L" completed";
     const auto cs = c.m.Swap(MKey("done.label", tabBits), label);
-    if (cs.prev) g.Text(*cs.prev, Font::Small, R(52, ry, W - 50, ry + kDoneH), TextSecondary, cs.out());
-    g.Text(label, Font::Small, R(52, ry, W - 50, ry + kDoneH), TextSecondary, cs.in());
+    if (cs.prev) g.Text(*cs.prev, Font::Small, R(kPriorityX - 6.5f, ry, W - 50, ry + kDoneH), TextSecondary, cs.out());
+    g.Text(label, Font::Small, R(kPriorityX - 6.5f, ry, W - 50, ry + kDoneH), TextSecondary, cs.in());
     const float chev = c.m.Fade(MKey("done.chev"), hov > 0.5f || ui.completedOpen, motion::Hover);
     Chevron(g, W - 30, ry + kDoneH / 2, 9, c.m.Fade(MKey("done.open"), ui.completedOpen, motion::Hover * 1.5f),
             TextTertiary, 0.5f + 0.5f * chev, 1.5f);
@@ -1107,6 +1231,23 @@ void DrawPanel(ViewCtx& c, D2D1_SIZE_F size) {
   }
   if (listA < 0.999f) g.PopLayer();
   g.Rt()->PopAxisAlignedClip();
+  if (held) {
+    // Lifted: a card of its own, a touch larger, with a soft shadow. All of it eases in and out.
+    D2D1_MATRIX_3X2_F m;
+    g.Rt()->GetTransform(&m);
+    const float s = 1 + 0.018f * lift;
+    g.Rt()->PushAxisAlignedClip(R(0, listTop - 14 * lift, W, listBottom + 14 * lift), D2D1_ANTIALIAS_MODE_ALIASED);
+    g.Rt()->SetTransform(D2D1::Matrix3x2F::Scale(s, s, D2D1::Point2F(W / 2, heldY + kRowH / 2)) *
+                         D2D1::Matrix3x2F::Translation(heldX, 0) * m);
+    const D2D1_RECT_F r = R(8, heldY + 1, W - 8, heldY + kRowH - 1);
+    g.Shadow(r, 9, 0.9f * lift);
+    g.FillRR(r, 9, Field, lift);
+    g.FillRR(r, 9, White, 0.05f * lift);
+    g.StrokeRR(R(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), 8.5f, CardEdge, 0.9f * lift, 1.f);
+    DrawRow(c, *held, heldY, W, listTop, listBottom, false, 1.f, 1.f, !drag.active, currentId == held->id, drag.active);
+    g.Rt()->SetTransform(m);
+    g.Rt()->PopAxisAlignedClip();
+  }
   c.m.SetFresh(wasFresh);
 
   if (ui.contentH > ui.viewH + 1) {
@@ -1207,7 +1348,9 @@ void DrawSurface(ViewCtx& c, D2D1_SIZE_F body, D2D1_SIZE_F target, bool dockRigh
     g.Rt()->GetTransform(&base);
     g.Rt()->SetTransform(D2D1::Matrix3x2F::Translation(x0, contentTop) * base);
     const size_t firstHit = c.hits.size();
+    ui.drag.ptrY -= contentTop, ui.drag.startY -= contentTop;  // the panel works in its own coordinates
     DrawPanel(c, D2D1::SizeF(PW, settledH));
+    ui.drag.ptrY += contentTop, ui.drag.startY += contentTop;
     g.Rt()->SetTransform(base);
     g.PopLayer();
     if (panel) {

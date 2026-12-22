@@ -191,7 +191,7 @@ const Task* CapsuleTask(const Store& s, const LocalTime& now) {
   const Task* top = groups.empty() ? nullptr : groups.front().items.front();
   const Task* up = UpNext(s, now);
   if (up && MinutesUntil(*up, now) <= 60) return up;  // something starting within the hour
-  if (top && Rank(*top, now) <= 3) return top;       // overdue or urgent
+  if (top && Lane(*top, now) == 0) return top;       // overdue, urgent, or put in Now by you
   return up ? up : top;
 }
 
@@ -246,28 +246,54 @@ int LitSegments(int minutes, int segments, int windowMinutes) {
   return std::min(lit, segments);
 }
 
+const wchar_t* const kLaneNames[3] = {L"Now", L"Next", L"Later"};
+
+int AutoLane(const Task& t, const LocalTime& now) {
+  const int r = Rank(t, now);
+  return r <= 3 ? 0 : r <= 5 ? 1 : 2;
+}
+
+bool Placed(const Task& t, const LocalTime& now) { return t.place > 0 && AutoLane(t, now) >= t.placeLane; }
+
+int Lane(const Task& t, const LocalTime& now) {
+  return t.lane > 0 && Placed(t, now) ? t.lane - 1 : AutoLane(t, now);
+}
+
+// Your order first; then each task you haven't placed goes in just after the last one that outranks
+// it, so new arrivals find a sensible spot without disturbing what you arranged.
+template <class Before>
+static void Arrange(std::vector<const Task*>& items, const LocalTime& now, Before before) {
+  std::vector<const Task*> out, rest;
+  for (auto* t : items) (Placed(*t, now) ? out : rest).push_back(t);
+  std::stable_sort(out.begin(), out.end(), [](const Task* a, const Task* b) { return a->place < b->place; });
+  std::stable_sort(rest.begin(), rest.end(), before);
+  for (auto* t : rest) {
+    size_t at = out.size();
+    while (at > 0 && !before(out[at - 1], t)) --at;
+    // Equals keep their stored order: go after them, not before.
+    while (at < out.size() && !before(t, out[at]) && !before(out[at], t)) ++at;
+    out.insert(out.begin() + at, t);
+  }
+  items = std::move(out);
+}
+
 static std::vector<Group> ByCategory(const Store& s, const std::vector<const Task*>& items, const LocalTime& now) {
   std::vector<Group> groups;
   for (auto& c : s.categories) {
-    Group g{c.name, c.color, {}};
+    Group g{c.name, c.color, {}, c.id};
     for (auto* t : items)
       if (t->category == c.id) g.items.push_back(t);
-    std::stable_sort(g.items.begin(), g.items.end(),
-                     [&](const Task* a, const Task* b) { return RankBefore(*a, *b, now); });
+    Arrange(g.items, now, [&](const Task* a, const Task* b) { return RankBefore(*a, *b, now); });
     if (!g.items.empty()) groups.push_back(std::move(g));
   }
   return groups;
 }
 
-// Now: overdue and urgent (ranks 1-3). Next: important, or urgent but low (4-5). Later: the rest.
 static std::vector<Group> ByPriority(const std::vector<const Task*>& items, const LocalTime& now) {
-  std::vector<const Task*> sorted = items;
-  std::stable_sort(sorted.begin(), sorted.end(), [&](const Task* a, const Task* b) { return RankBefore(*a, *b, now); });
-  Group g[3] = {{L"Now", 0, {}}, {L"Next", 0, {}}, {L"Later", 0, {}}};
-  for (auto* t : sorted) {
-    const int r = Rank(*t, now);
-    g[r <= 3 ? 0 : r <= 5 ? 1 : 2].items.push_back(t);
-  }
+  Group g[3];
+  for (int i = 0; i < 3; ++i) g[i].title = kLaneNames[i], g[i].key = i;
+  for (auto* t : items) g[Lane(*t, now)].items.push_back(t);
+  for (auto& x : g) Arrange(x.items, now, [&](const Task* a, const Task* b) { return RankBefore(*a, *b, now); });
   std::vector<Group> out;
   for (auto& x : g)
     if (!x.items.empty()) out.push_back(std::move(x));
@@ -293,11 +319,11 @@ std::vector<Group> BuildGroups(const Store& s, const LocalTime& now, Tab tab, in
     }
     std::vector<Group> groups;
     for (auto& [day, list] : byDay) {
-      std::stable_sort(list.begin(), list.end(), [&](const Task* a, const Task* b) {
+      Arrange(list, now, [&](const Task* a, const Task* b) {
         const int am = a->hasDay && a->hasTime ? a->minute : 1440, bm = b->hasDay && b->hasTime ? b->minute : 1440;
         return am != bm ? am < bm : RankBefore(*a, *b, now);
       });
-      groups.push_back({FormatDayLabel(day, now.day), 0, list});
+      groups.push_back({FormatDayLabel(day, now.day), 0, list, day});
     }
     return groups;
   }
@@ -307,6 +333,128 @@ std::vector<Group> BuildGroups(const Store& s, const LocalTime& now, Tab tab, in
     items.push_back(&t);
   }
   return by == GroupBy::Priority ? ByPriority(items, now) : ByCategory(s, items, now);
+}
+
+static const Group* GroupOf(const std::vector<Group>& groups, int id, size_t* at) {
+  for (auto& g : groups)
+    for (size_t i = 0; i < g.items.size(); ++i)
+      if (g.items[i]->id == id) {
+        if (at) *at = i;
+        return &g;
+      }
+  return nullptr;
+}
+
+std::vector<Task> PlanMove(const Store& s, const LocalTime& now, const RowMove& m) {
+  const Task* live = s.Find(m.id);
+  if (!live || live->done) return {};
+  const auto groups = BuildGroups(s, now, m.tab, 0, m.by);
+  const Group* from = GroupOf(groups, m.id, nullptr);
+  if (from && from->key == m.group) {  // back where it was: nothing to save
+    std::vector<int> ids;
+    for (auto* t : from->items) ids.push_back(t->id);
+    if (ids == m.order) return {};
+  }
+  Task moved = *live;
+  if (m.tab == Tab::Upcoming) {
+    if (!from || from->key != m.group) {
+      moved.hasDay = true, moved.day = m.group;
+      moved.setBy |= kSetWhen, moved.aiSet &= ~kSetWhen;
+    }
+  } else if (m.by == GroupBy::List) {
+    if (moved.category != static_cast<int>(m.group)) {
+      if (!s.CategoryById(static_cast<int>(m.group))) return {};
+      moved.category = static_cast<int>(m.group);
+      moved.setBy |= kSetCategory, moved.aiSet &= ~kSetCategory;
+    }
+  } else {
+    if (m.group < 0 || m.group > 2) return {};
+    moved.lane = m.group == AutoLane(moved, now) ? 0 : static_cast<int>(m.group) + 1;
+  }
+  if (m.tab == Tab::Upcoming || m.by == GroupBy::List)
+    if (!Placed(*live, now)) moved.lane = 0;  // a placement that had let go doesn't come back
+  moved.placeLane = AutoLane(moved, now);
+
+  // Your whole order as it stands, without the moved task; then the group's tasks join it in the order
+  // shown. Tasks elsewhere keep their order among themselves.
+  std::vector<const Task*> seq;
+  for (auto& t : s.tasks)
+    if (t.id != m.id && Placed(t, now)) seq.push_back(&t);
+  std::stable_sort(seq.begin(), seq.end(), [](const Task* a, const Task* b) { return a->place < b->place; });
+  std::vector<int> ids;
+  for (auto* t : seq) ids.push_back(t->id);
+  auto find = [&](int id) { return std::find(ids.begin(), ids.end(), id); };
+  std::vector<int> joined;
+  int prev = 0;
+  for (size_t i = 0; i < m.order.size(); ++i) {
+    const int id = m.order[i];
+    const Task* t = s.Find(id);
+    if (!t || t->done) continue;
+    if (find(id) == ids.end()) {
+      // Anywhere between its neighbours here reads the same in this view, so it goes as near as it can
+      // to where it was: the other views change no more than they must.
+      const ptrdiff_t lo = prev ? find(prev) - ids.begin() + 1 : 0;
+      auto next = ids.end();
+      for (size_t k = i + 1; k < m.order.size() && next == ids.end(); ++k) next = find(m.order[k]);
+      ptrdiff_t at = next - ids.begin();
+      if (id == m.id && Placed(*live, now)) {
+        const ptrdiff_t was = std::count_if(seq.begin(), seq.end(), [&](const Task* q) { return q->place < live->place; });
+        at = std::clamp(was, lo, std::max(lo, at));
+      } else if (prev) {
+        at = lo;
+      }
+      ids.insert(ids.begin() + at, id);
+      joined.push_back(id);
+    }
+    prev = id;
+  }
+  std::vector<Task> out;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    const Task* was = s.Find(ids[i]);
+    Task t = ids[i] == m.id ? moved : *was;
+    if (t.id != m.id && std::find(joined.begin(), joined.end(), t.id) != joined.end())
+      t.lane = 0, t.placeLane = AutoLane(t, now);
+    t.place = static_cast<int>(i) + 1;
+    if (t.id == m.id || t.place != was->place || t.lane != was->lane || t.placeLane != was->placeLane) out.push_back(t);
+  }
+  return out;
+}
+
+bool StepMove(const Store& s, const LocalTime& now, int id, int dir, RowMove& m) {
+  auto groups = BuildGroups(s, now, m.tab, 0, m.by);
+  if (m.tab != Tab::Upcoming && m.by == GroupBy::Priority) {  // empty lanes count: you can step into them
+    std::vector<Group> all(3);
+    for (int i = 0; i < 3; ++i) all[i].key = i;
+    for (auto& g : groups) all[static_cast<size_t>(g.key)] = std::move(g);
+    groups = std::move(all);
+  }
+  size_t at = 0;
+  const Group* from = GroupOf(groups, id, &at);
+  if (!from) return false;
+  const Group* to = from;
+  const bool leaves = dir < 0 ? at == 0 : at + 1 == from->items.size();
+  if (leaves) {
+    const ptrdiff_t gi = (from - groups.data()) + (dir < 0 ? -1 : 1);
+    if (gi < 0 || gi >= static_cast<ptrdiff_t>(groups.size())) return false;
+    to = &groups[gi];
+  }
+  m.id = id;
+  m.group = to->key;
+  m.order.clear();
+  for (auto* t : to->items)
+    if (t->id != id) m.order.push_back(t->id);
+  const size_t pos = !leaves ? at + dir : dir < 0 ? m.order.size() : 0;
+  m.order.insert(m.order.begin() + pos, id);
+  return true;
+}
+
+void EditKeepsPlace(Task& next, const Task& before, const LocalTime& now) {
+  if (next.priority == before.priority && next.urgency == before.urgency && next.hasDue == before.hasDue &&
+      next.dueDay == before.dueDay && next.hasDueTime == before.hasDueTime && next.dueMinute == before.dueMinute)
+    return;
+  next.lane = 0;
+  if (AutoLane(next, now) != Lane(before, now)) next.place = 0;
+  next.placeLane = next.place ? AutoLane(next, now) : 0;
 }
 
 std::vector<const Task*> Completed(const Store& s, const LocalTime& now, Tab tab) {

@@ -38,6 +38,12 @@ struct Task {
   int setBy = 0;            // SetBy bits: fields you set yourself (the AI never overwrites them)
   int aiSet = 0;            // SetBy bits: fields the AI filled in (shown with an "AI" tag until changed)
   int64_t createdDay = 0;
+
+  // Where you put it by hand (dragging, or Alt+Up/Down). 0 = Pebble sorts it.
+  int place = 0;      // its position in your own order, shared by every view
+  int lane = 0;       // kept in Now (1), Next (2) or Later (3) whatever its rank says; 0 = by rank
+  int placeLane = 0;  // the lane its rank gave when placed (0..2): once it becomes more pressing than
+                      // that, the placement lets go and it rises by itself
 };
 
 enum Priority { kLow = 1, kMedium = 2, kHigh = 3 };
@@ -77,6 +83,7 @@ struct Group {
   std::wstring title;
   uint32_t color = 0;
   std::vector<const Task*> items;
+  int64_t key = 0;  // which group this is: the lane (0 Now, 1 Next, 2 Later), the list's id, or the day
 };
 
 struct Progress {
@@ -128,6 +135,12 @@ int64_t UrgentFromDay(const Task& t);
 int Rank(const Task& t, const LocalTime& now);
 // The one order used everywhere: rank, then earlier deadline, earlier plan, then manual order.
 bool RankBefore(const Task& a, const Task& b, const LocalTime& now);
+// Now (0): overdue and urgent. Next (1): important, or urgent but low. Later (2): the rest.
+int AutoLane(const Task& t, const LocalTime& now);  // from its rank alone
+int Lane(const Task& t, const LocalTime& now);      // where you put it, else from its rank
+// You placed it by hand and that still holds.
+bool Placed(const Task& t, const LocalTime& now);
+extern const wchar_t* const kLaneNames[3];
 // How much of the period has passed, 0..1; negative when the task has no period to show.
 float PeriodProgress(const Task& t, const LocalTime& now);
 bool IsTodayScope(const Task& t, const LocalTime& now);
@@ -147,6 +160,22 @@ int LitSegments(int minutes, int segments = 6, int windowMinutes = 60);
 enum class GroupBy { Priority = 0, List = 1 };
 std::vector<Group> BuildGroups(const Store& s, const LocalTime& now, Tab tab, int excludeId,
                                GroupBy by = GroupBy::List);
+// Moving a task by hand: it lands in `group` (Group::key) of a view, whose open tasks then read `order`
+// (the moved one included). In another lane it is kept there (priority and deadline stay as they are);
+// in another list or day it takes that list or planned day.
+struct RowMove {
+  int id = 0;
+  Tab tab = Tab::Today;
+  GroupBy by = GroupBy::Priority;
+  int64_t group = 0;
+  std::vector<int> order;
+};
+// The tasks the move changes, as they should be saved. Empty when it ends where it started.
+std::vector<Task> PlanMove(const Store& s, const LocalTime& now, const RowMove& m);
+// One step up (-1) or down (+1), into the neighbouring group at an end. False when there's nowhere to go.
+bool StepMove(const Store& s, const LocalTime& now, int id, int dir, RowMove& m);
+// After an edit: a new priority, urgency or deadline decides the lane again, over an earlier placement.
+void EditKeepsPlace(Task& next, const Task& before, const LocalTime& now);
 std::vector<const Task*> Completed(const Store& s, const LocalTime& now, Tab tab);
 ParsedCapture ParseCapture(const Store& s, const std::wstring& text, int64_t today = 0);
 std::wstring Trim(const std::wstring& s);

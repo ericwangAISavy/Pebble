@@ -1,4 +1,5 @@
 #pragma once
+#include <unordered_map>
 #include <d2d1_1.h>
 #include <dwrite.h>
 #include <wincodec.h>
@@ -73,6 +74,7 @@ class Gfx {
   float ImageAspect(int resource);  // width / height, or 0 when it couldn't be loaded
 
  private:
+  std::map<int, std::unordered_map<std::wstring, float>> widths_;  // measured text, by font
   ComPtr<ID2D1Factory1> factory_;
   ComPtr<IDWriteFactory> dwrite_;
   ComPtr<ID2D1StrokeStyle> round_;

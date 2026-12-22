@@ -118,7 +118,7 @@ The list stays calm, so most rows show at most two small marks.
   - High: the check ring turns gold and slightly heavier (a dot before the title crowded the urgent bar).
   - Medium: nothing, to keep the list quiet.
   - Low: the title in a softer tone.
-- **Urgent**: a slim warm bar on the row's left edge, the same place the current-task bar sits now.
+- **Urgent**: said in words, by the Now group and the deadline chip; an "Urgent" chip when there is no deadline. The row's left edge carries no colour codes (the earlier bars needed explaining). The capsule's task has a slightly heavier title.
 - **Deadline chip**, on the right:
   - "Due Fri" when it is far off;
   - "Due 5 PM" on the day itself;
@@ -129,7 +129,7 @@ The list stays calm, so most rows show at most two small marks.
   - the current task's second line shows its deadline ("Due today 5 PM") instead of its list when it has one;
   - the orb's existing "due" glow also comes on when a deadline is within the hour.
 
-Colours keep their meaning. Red-orange is only for overdue, amber is for High, and the warm bar is for urgent. All three pass contrast checks against the dark glass, and high-contrast mode swaps them for icons with text labels.
+Colours keep their meaning. Red-orange is only for overdue, amber is for High, and warm orange is for urgent. All three pass contrast checks against the dark glass, and high-contrast mode swaps them for icons with text labels.
 
 ## 9. Storage
 
@@ -154,6 +154,18 @@ Existing tasks become Medium, Auto, with no deadline, so nothing changes for the
   - explicit tags.
 - **Self-test**: `Pebble.exe --shots --fixture=priorities --out=<folder>` captures every row state, the view menu, the hover button and Task details. It also checks typing a deadline, the Low priority segment, Undo, and Delete then Undo. It drives Pebble directly, so moving the mouse can't spoil it.
 - **Real AI runs**: the two acceptance sentences through your Claude Code. Each run uses your Claude plan, so I'll ask first.
+
+## 11. Your own order (moving tasks by hand)
+
+- **Pick up:** press anywhere on an open task and move. The row lifts and follows the pointer, the others glide aside, and a faint outline marks where it will land. Esc, or anything else taking the mouse, puts it back. Dragging Pebble itself still works from its header, the capsule and empty space.
+- **Edges:** near the top or bottom the list scrolls. Past the last group, the next empty one (Next, Later) opens; past the first, the one above.
+- **Another group:** in Now / Next / Later the task is kept where you put it, and its priority and deadline don't change. By list, it joins that list. In Upcoming, it's planned for that day; its deadline stays.
+- **One order, every view:** `place` is shared. A move shifts a task only as far as the drop needs.
+- **New tasks** go after the last task that outranks them, so your arrangement stays put.
+- **It lets go when it should:** once a task becomes more pressing than when you placed it (it turns urgent or overdue), it rises by itself. Setting its priority, urgency or deadline by hand also decides its lane again.
+- **Keyboard:** Alt+Up / Alt+Down. **Undo** covers every move. The task menu has "Sort everything automatically".
+- **Storage:** schema version 5 adds `place`, `lane` and `place_lane`; 0 means Pebble sorts the task.
+- **Check:** `Pebble.exe --drag --fixture=priorities --out=<folder>` uses its own pointer, and measures each frame.
 
 ## Order of work
 

@@ -32,6 +32,26 @@ struct Hit {
   std::wstring label;  // accessible name (also used by the self-test)
 };
 
+// A row being moved by hand. The app starts and ends it and says where the pointer is; drawing works
+// out where the row would land and leaves that here.
+struct RowDrag {
+  int id = 0;             // the row held, or (active false) gliding into place after it was let go
+  bool active = false;
+  float ptrX = 0, ptrY = 0;      // pointer, in surface DIPs
+  float startX = 0, startY = 0;  // where it was picked up
+  float grab = 0;         // from the row's top to the pointer
+  bool grabbed = false;   // grab is known (set by the first frame)
+  bool slotted = false;   // group and index are known
+  int64_t group = 0;      // where it would land: Group::key, and how many rows come before it
+  int index = 0;
+  int64_t fromGroup = 0;
+  int lanes = 0;          // empty lanes opened by dragging past an end (bits); they stay until it's dropped
+  double lastMs = 0;      // for scrolling at the edges
+  bool again = false;     // something moved on without the pointer: draw another frame soon
+  std::vector<int> order;  // the landing group's rows, this one included
+  std::wstring groupName;
+};
+
 struct UiState {
   Mode mode = Mode::Capsule;
   Voice voice = Voice::Off;
@@ -70,6 +90,7 @@ struct UiState {
   bool sceneFresh = false;   // first frame after a mode or voice-state change (no per-item fade-ins)
   std::vector<std::pair<int, double>> recentDone;  // task id, Motion time it was completed: stays in place briefly
   int revealId = 0;
+  RowDrag drag;
   std::wstring shortcutLabel = L"Ctrl+Alt+Space";
 
   // Outputs of the last render.

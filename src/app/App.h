@@ -35,12 +35,14 @@ struct Options {
   std::wstring claudeExe;  // overrides the claude.exe lookup (also turns sorting on in fixture modes)
   std::wstring perfLog;
   std::wstring outDir;  // self-test captures and log
+  bool dragTest = false;  // --drag: only the row-moving test (its own pointer, no real mouse)
   bool shots = false;   // --shots: only the screenshot run for a fixture (no input, no focus checks)
 };
 
 class App;
 int RunSelfTest(App& app);
 int RunShots(App& app);
+int RunDrag(App& app);
 
 class App {
  public:
@@ -130,6 +132,12 @@ class App {
   enum class MenuPart { All, Deadline, Priority };
   void ShowTaskMenu(int id, MenuPart part, const POINT* at);
   void SetPriority(int id, int priority);
+  // Moving rows by hand: pick up, let go (or put back), or one step with Alt+Up / Alt+Down.
+  void StartRowDrag(int id);
+  void EndRowDrag(bool commit);
+  bool MoveRow(int id, int dir);
+  bool SaveMove(const RowMove& m, const std::wstring& groupName, bool otherGroup);
+  void ResetOrder();
   void OpenEditor(int id);
   bool RowScreenPoint(int id, Act act, POINT& pt) const;
   UINT TrackMenu(HMENU m, POINT pt);
@@ -143,6 +151,7 @@ class App {
   // Input.
   const Hit* HitAt(float x, float y) const;
   D2D1_POINT_2F ClientToDip(int x, int y) const;
+  void PointerPos(POINT& pt) const;
   void OnMouseMove(int x, int y);
   void OnButtonDown(int x, int y);
   void OnButtonUp(int x, int y);
@@ -253,9 +262,13 @@ class App {
   bool mouseDown_ = false, dragging_ = false, tracking_ = false;
   POINT downScreen_{};
   RectI downVisual_{};
+  POINT dragPt_{};    // the pointer while a row is held (screen px)
   int dragLeft_ = 0;  // where the dragged surface's left edge follows the pointer (px)
   Act downAct_ = Act::None;
   int downArg_ = 0;
+
+  bool testPointer_ = false;  // the self-test holds the pointer (testPt_), so your mouse can't disturb it
+  POINT testPt_{};
 
   bool firstFrame_ = true;
   int frames_ = 0;

@@ -42,7 +42,7 @@ NewTask TypedTask(const ParsedCapture& p, int64_t today);
 
 class Db {
  public:
-  static constexpr int kSchemaVersion = 4;
+  static constexpr int kSchemaVersion = 5;
 
   Db() = default;
   Db(const Db&) = delete;
@@ -77,6 +77,8 @@ class Db {
   bool SetDone(int taskId, bool done, int64_t today);
   // Saves a hand edit: title, list, plan, period, deadline, priority, urgency and who set them.
   bool UpdateTask(const Task& t);
+  // The same for several tasks, all or none (a new order touches more than the task that moved).
+  bool UpdateTasks(const std::vector<Task>& list);
   // Deletes one task. RestoreTask puts it back exactly (same id, place and fields) for Undo.
   bool DeleteTask(int taskId);
   bool RestoreTask(const Task& t);

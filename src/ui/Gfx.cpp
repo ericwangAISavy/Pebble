@@ -199,10 +199,14 @@ ComPtr<IDWriteTextLayout> Gfx::Layout(const std::wstring& s, Font f, float w, fl
 }
 
 float Gfx::TextWidth(const std::wstring& s, Font f) {
+  // The same few strings are measured on every frame, so remember them: a drag draws far more cheaply.
+  auto& known = widths_[static_cast<int>(f)];
+  if (auto it = known.find(s); it != known.end()) return it->second;
   auto l = Layout(s, f, 10000.f, 100.f);
   DWRITE_TEXT_METRICS m{};
-  if (l) l->GetMetrics(&m);
-  return m.widthIncludingTrailingWhitespace;
+  if (!l || FAILED(l->GetMetrics(&m))) return 0.f;
+  if (known.size() >= 256) known.clear();
+  return known[s] = m.widthIncludingTrailingWhitespace;
 }
 
 bool Gfx::Text(const std::wstring& s, Font f, const D2D1_RECT_F& r, uint32_t rgb, float a,

@@ -39,7 +39,7 @@ constexpr double kRestartAfterIdleMs = 2 * 60 * 1000;  // untouched this long, P
 
 constexpr UINT_PTR kTimerMinute = 1, kTimerFlash = 2, kTimerHover = 3, kTimerVoice = 4, kTimerTranscribe = 5,
                      kTimerRaise = 6, kTimerFrame = 7, kTimerIdle = 8, kTimerAmbient = 9, kTimerAmbientSoon = 10,
-                     kTimerUpdate = 11, kTimerUpdateIdle = 12;
+                     kTimerUpdate = 11, kTimerUpdateIdle = 12, kTimerRowDrag = 13;
 constexpr UINT kAmbientEveryMs = 2500;  // the background is re-read this often while Pebble is shown
 constexpr double kIdleDelayMs = 1500;  // Pebble settles to its idle opacity this long after use
 constexpr int kHotkeyCapture = 1;
@@ -151,7 +151,7 @@ int App::Run(const Options& opt) {
 
   int code = 0;
   if (opt.selfTest) {
-    code = opt.shots ? RunShots(*this) : RunSelfTest(*this);
+    code = opt.dragTest ? RunDrag(*this) : opt.shots ? RunShots(*this) : RunSelfTest(*this);
     DestroyWindow(hwnd_);
   }
   MSG msg;
@@ -467,6 +467,11 @@ void App::Render() {
   const float padDip = padPx_ / scale_;
   rt_->SetTransform(D2D1::Matrix3x2F::Translation(padDip, padDip));
   gfx_.Begin(rt_.Get());
+  if (ui_.drag.active) {
+    ui_.drag.ptrX = (dragPt_.x - visual_.l) / scale_;
+    ui_.drag.ptrY = (dragPt_.y - visual_.t) / scale_;
+    if (!ui_.drag.grabbed) ui_.drag.startX = ui_.drag.ptrX, ui_.drag.startY = ui_.drag.ptrY;
+  }
   DrawSurface(ctx, D2D1::SizeF(w / scale_, h / scale_), size, anchor_.h == HAlign::Right,
               anchor_.v == VAlign::Bottom);
   // Showing and hiding fade rather than cut; moving to the other side dips and comes back.
@@ -572,6 +577,8 @@ void App::Expand() {
 }
 
 void App::Collapse(bool restoreFocus) {
+  EndRowDrag(false);
+  ui_.drag = {};
   StopVoice();
   editor_.Close();  // details belong to the open list
   ui_.mode = Mode::Capsule;
@@ -756,14 +763,18 @@ void App::UndoLast() {
   if (editUndo_.armed) {  // the latest action was a hand edit: put the tasks back as they were
     editUndo_.armed = false;
     bool ok = true;
-    for (const Task& t : editUndo_.before) {
-      if (editUndo_.deleted) {
+    if (editUndo_.deleted) {
+      for (const Task& t : editUndo_.before) {
         ok = db_.RestoreTask(t) && ok;
         if (ok) store_.Put(t);
-      } else if (Task* live = store_.Find(t.id)) {
-        ok = db_.UpdateTask(t) && ok;
-        if (ok) *live = t;
       }
+    } else {
+      std::vector<Task> back;
+      for (const Task& t : editUndo_.before)
+        if (store_.Find(t.id)) back.push_back(t);
+      ok = db_.UpdateTasks(back);
+      if (ok)
+        for (const Task& t : back) *store_.Find(t.id) = t;
     }
     if (!ok) Notify(L"Pebble couldn't undo that", db_.Error());
     ShowFlash(editUndo_.deleted ? L"Task restored" : L"Change undone", !ok, false, 1800);
@@ -792,6 +803,7 @@ bool App::EditTask(int id, int fields, const std::function<void(Task&)>& change,
   change(next);
   next.setBy |= fields;
   next.aiSet &= ~fields;  // no longer a guess
+  EditKeepsPlace(next, *live, clock_->Now());
   if (!db_.UpdateTask(next)) {
     ShowFlash(L"Couldn't save that change", true, false, 3000);
     Notify(L"Pebble couldn't save that change", db_.Error());
@@ -851,7 +863,7 @@ enum : UINT {
   kTmHigh = 3001, kTmMedium, kTmLow,
   kTmDueToday, kTmDueTomorrow, kTmDueWeek, kTmDueNextWeek, kTmDueMonth, kTmDuePick, kTmDueNone,
   kTmUrgAuto, kTmUrgYes, kTmUrgNo,
-  kTmEdit, kTmDelete,
+  kTmEdit, kTmDelete, kTmUp, kTmDown, kTmAutoOrder,
   kTmList = 3100,  // + category index
 };
 
@@ -882,6 +894,93 @@ void AddDeadlineItems(HMENU m, const Task& t, const LocalTime& now) {
 void App::SetPriority(int id, int priority) {
   const wchar_t* name = priority == kHigh ? L"High" : priority == kLow ? L"Low" : L"Medium";
   EditTask(id, kSetPriority, [&](Task& x) { x.priority = priority; }, std::wstring(name) + L" priority");
+}
+
+void App::StartRowDrag(int id) {
+  const Task* t = store_.Find(id);
+  if (!t || t->done || ui_.mode != Mode::Panel) return;
+  ui_.drag = {};
+  ui_.drag.id = id;
+  ui_.drag.active = true;
+  ui_.hoverAct = ui_.pressAct = Act::None;
+  ui_.menuOpen = false;
+  lastRowClick_ = 0;  // this press was no click
+  SetTimer(hwnd_, kTimerRowDrag, 30, nullptr);
+}
+
+void App::EndRowDrag(bool commit) {
+  if (!ui_.drag.active) return;
+  KillTimer(hwnd_, kTimerRowDrag);
+  RowDrag& d = ui_.drag;
+  d.active = false;  // it glides from where it is: to its new place, or back to its old one
+  const Task* t = store_.Find(d.id);
+  if (commit && t && !t->done && d.slotted && !d.order.empty())
+    SaveMove({d.id, ui_.tab, ui_.groupBy, d.group, d.order}, d.groupName, d.group != d.fromGroup);
+  Render();
+}
+
+bool App::SaveMove(const RowMove& m, const std::wstring& groupName, bool otherGroup) {
+  const std::vector<Task> plan = PlanMove(store_, clock_->Now(), m);
+  if (plan.empty()) return true;  // back where it was
+  if (!db_.UpdateTasks(plan)) {
+    ShowFlash(L"Couldn't save that move", true, false, 3000);
+    Notify(L"Pebble couldn't save that move", db_.Error());
+    return false;
+  }
+  editUndo_ = {true, false, {}};
+  for (const Task& t : plan) {
+    Task* live = store_.Find(t.id);
+    editUndo_.before.push_back(*live);
+    *live = t;
+  }
+  if (otherGroup) {
+    ShowFlash(L"Moved to " + groupName, false, true, 5000);
+  } else if (ui_.flashUndo) {
+    // A plain reorder shows itself, so it says nothing; but an older message's Undo would now undo this.
+    ui_.flash.clear();
+    ui_.flashUndo = false;
+    KillTimer(hwnd_, kTimerFlash);
+  }
+  if (editor_.hwnd()) editor_.Refresh();
+  return true;
+}
+
+bool App::MoveRow(int id, int dir) {
+  const LocalTime now = clock_->Now();
+  RowMove m{id, ui_.tab, ui_.groupBy};
+  if (!StepMove(store_, now, id, dir, m)) return false;
+  std::wstring name;
+  bool other = true;
+  if (ui_.tab != Tab::Upcoming && ui_.groupBy == GroupBy::Priority) name = kLaneNames[m.group];
+  for (auto& g : BuildGroups(store_, now, ui_.tab, 0, ui_.groupBy))
+    if (g.key == m.group) {
+      name = g.title;
+      for (auto* t : g.items) other = other && t->id != id;
+    }
+  SaveMove(m, name, other);
+  ui_.revealId = id;
+  Render();
+  return true;
+}
+
+void App::ResetOrder() {
+  std::vector<Task> next;
+  std::vector<Task> before;
+  for (const Task& t : store_.tasks)
+    if (t.place) {
+      before.push_back(t);
+      next.push_back(t);
+      next.back().place = next.back().lane = next.back().placeLane = 0;
+    }
+  if (next.empty()) return;
+  if (!db_.UpdateTasks(next)) {
+    ShowFlash(L"Couldn't save that change", true, false, 3000);
+  } else {
+    for (const Task& t : next) *store_.Find(t.id) = t;
+    editUndo_ = {true, false, std::move(before)};
+    ShowFlash(L"Sorted automatically", false, true, 6000);
+  }
+  Render();
 }
 
 void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
@@ -928,6 +1027,12 @@ void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(list),
                 (L"Move to\t" + (cat ? cat->name : std::wstring(L"Inbox"))).c_str());
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    RowMove step{id, ui_.tab, ui_.groupBy};
+    AppendMenuW(m, MF_STRING | (StepMove(store_, now, id, -1, step) ? 0 : MF_GRAYED), kTmUp, L"Move up\tAlt+\u2191");
+    AppendMenuW(m, MF_STRING | (StepMove(store_, now, id, +1, step) ? 0 : MF_GRAYED), kTmDown, L"Move down\tAlt+\u2193");
+    if (std::any_of(store_.tasks.begin(), store_.tasks.end(), [](const Task& x) { return !x.done && x.place; }))
+      AppendMenuW(m, MF_STRING, kTmAutoOrder, L"Sort everything automatically");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, kTmEdit, L"Edit details\u2026\tEnter");
     AppendMenuW(m, MF_STRING, kTmDelete, L"Delete\tDel");
   }
@@ -958,6 +1063,9 @@ void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
     case kTmUrgYes: EditTask(id, kSetUrgency, [](Task& x) { x.urgency = kUrgent; }, L"Marked urgent"); break;
     case kTmUrgNo: EditTask(id, kSetUrgency, [](Task& x) { x.urgency = kNotUrgent; }, L"Marked not urgent"); break;
     case kTmDelete: DeleteTask(id); break;
+    case kTmUp: MoveRow(id, -1); break;
+    case kTmDown: MoveRow(id, +1); break;
+    case kTmAutoOrder: ResetOrder(); break;
     case kTmDuePick:
     case kTmEdit: OpenEditor(id); break;
     default:
@@ -1582,15 +1690,37 @@ const Hit* App::HitAt(float x, float y) const {
   return nullptr;
 }
 
+void App::PointerPos(POINT& pt) const {
+  if (testPointer_) pt = testPt_;
+  else GetCursorPos(&pt);
+}
+
 void App::OnMouseMove(int x, int y) {
   if (!tracking_) {
     TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
     TrackMouseEvent(&tme);
     tracking_ = true;
   }
+  if (ui_.drag.active) {
+    PointerPos(dragPt_);
+    Render();
+    return;
+  }
   if (mouseDown_) {
     POINT pt;
-    GetCursorPos(&pt);
+    PointerPos(pt);
+    // A press anywhere on an open task that turns into a drag picks the row up; elsewhere it moves Pebble.
+    const bool onRow = downAct_ == Act::Row || downAct_ == Act::Check || downAct_ == Act::RowPriority ||
+                       downAct_ == Act::RowDue || downAct_ == Act::RowMore;
+    const Task* rowTask = onRow && ui_.mode == Mode::Panel ? store_.Find(downArg_) : nullptr;
+    if (!dragging_ && rowTask && !rowTask->done &&
+        (std::abs(pt.x - downScreen_.x) > GetSystemMetrics(SM_CXDRAG) ||
+         std::abs(pt.y - downScreen_.y) > GetSystemMetrics(SM_CYDRAG))) {
+      dragPt_ = pt;
+      StartRowDrag(downArg_);
+      Render();
+      return;
+    }
     const bool draggable = downAct_ == Act::Surface || downAct_ == Act::Title || downAct_ == Act::List ||
                            downAct_ == Act::Row || downAct_ == Act::Tuck;
     if (!dragging_ && draggable &&
@@ -1627,7 +1757,7 @@ void App::OnButtonDown(int x, int y) {
   SetCapture(hwnd_);
   mouseDown_ = true;
   dragging_ = false;
-  GetCursorPos(&downScreen_);
+  PointerPos(downScreen_);
   downVisual_ = visual_;
   const D2D1_POINT_2F p = ClientToDip(x, y);
   const Hit* h = HitAt(p.x, p.y);
@@ -1647,6 +1777,12 @@ void App::OnButtonUp(int x, int y) {
   // Read state first: ReleaseCapture sends WM_CAPTURECHANGED synchronously, which clears it.
   const bool wasDown = mouseDown_, wasDragging = dragging_;
   mouseDown_ = dragging_ = false;
+  if (ui_.drag.active) {
+    EndRowDrag(true);
+    if (GetCapture() == hwnd_) ReleaseCapture();
+    OnMouseMove(x, y);  // what's under the pointer now
+    return;
+  }
   if (GetCapture() == hwnd_) ReleaseCapture();
   if (wasDragging) return DockAfterDrag();
   if (!wasDown) return;
@@ -1685,6 +1821,10 @@ void App::MoveFocus(int dir, bool rowsOnly) {
 }
 
 bool App::OnKey(WPARAM vk) {
+  if (ui_.drag.active) {  // holding a row: Esc puts it back, other keys wait
+    if (vk == VK_ESCAPE) EndRowDrag(false), mouseDown_ = false;
+    return true;
+  }
   const bool ctrl = KeyDown(VK_CONTROL), shift = KeyDown(VK_SHIFT);
   if (ui_.voice != Voice::Off) {
     if (vk == VK_ESCAPE) Activate(Act::VoiceCancel, 0, true);
@@ -2003,12 +2143,14 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_CAPTURECHANGED:
       mouseDown_ = dragging_ = false;
+      EndRowDrag(false);  // something took the mouse away: put the row back
       if (ui_.pressAct != Act::None) {
         ui_.pressAct = Act::None;
         Render();
       }
       return 0;
     case WM_RBUTTONUP: {
+      if (ui_.drag.active) return 0;
       POINT pt;
       GetCursorPos(&pt);
       const D2D1_POINT_2F p = ClientToDip(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
@@ -2026,6 +2168,13 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SYSKEYDOWN:
       if (wp == VK_F10 && KeyDown(VK_SHIFT) && OnKey(VK_APPS)) return 0;
+      // Alt+Up / Alt+Down move the focused task.
+      if ((wp == VK_UP || wp == VK_DOWN) && ui_.mode == Mode::Panel && ui_.focusAct == Act::Row && !ui_.fieldFocused &&
+          ui_.voice == Voice::Off && !ui_.drag.active) {
+        ui_.focusVisible = true;
+        MoveRow(ui_.focusArg, wp == VK_UP ? -1 : +1);
+        return 0;
+      }
       break;
     case WM_MOUSEWHEEL:
       OnWheel(GET_WHEEL_DELTA_WPARAM(wp));
@@ -2046,6 +2195,11 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       switch (wp) {
         case kTimerMinute: OnMinute(); break;
         case kTimerFrame: Render(); break;
+        case kTimerRowDrag:
+          // The list usually doesn't have the keyboard, so Esc is looked for here.
+          if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) EndRowDrag(false), mouseDown_ = false;
+          else if (ui_.drag.again) Render();
+          break;
         case kTimerRaise:
           KillTimer(hwnd_, kTimerRaise);
           if (!hidden_ && !suppressed_) RaiseTopmost();
@@ -2126,6 +2280,7 @@ LRESULT App::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_APP_OUTSIDE:
       if (ui_.mode == Mode::Capsule || (ui_.mode == Mode::Panel && ui_.pinned)) return 0;
+      if (opt_.dragTest || opt_.shots) return 0;  // a click of yours elsewhere mustn't end these runs
       Collapse(false);
       return 0;
     case WM_APP_FOREGROUND:
