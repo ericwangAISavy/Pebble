@@ -399,6 +399,8 @@ void App::Render() {
     anchorSet_ = true;
   }
 
+  store_.Roll(clock_->Now().day);  // repeating tasks come back on a new day
+
   const bool wasAnimating = animTimer_;
   motion_.SetReduced(ui_.reducedMotion || (opt_.selfTest && !motionInSelfTest_));
   motion_.BeginFrame(MotionNow());
@@ -654,7 +656,14 @@ void App::Commit() {
 
 // Inserts a capture's tasks and reports it. On failure the capture stays pending in the
 // database and is finished at the next start, so nothing is lost and nothing doubles.
-void App::ApplyNow(int64_t capture, const std::vector<NewTask>& items, const std::wstring& addedLabel, bool error) {
+void App::ApplyNow(int64_t capture, std::vector<NewTask> items, const std::wstring& addedLabel, bool error) {
+  // A repeating task whose time has already gone by today starts tomorrow, not overdue.
+  const LocalTime now = clock_->Now();
+  for (NewTask& t : items) {
+    if (!t.repeat) continue;
+    if (t.hasDue && t.hasDueTime && t.dueDay <= now.day && t.dueMinute < now.Minute()) t.dueDay = now.day + 1;
+    if (t.hasDay && t.hasTime && t.day <= now.day && t.minute < now.Minute()) t.day = now.day + 1;
+  }
   std::vector<Task> made;
   if (!db_.ApplyCapture(capture, items, &made)) {
     ShowFlash(L"Couldn't save \u00b7 kept for later", true, false, 3000);
@@ -678,9 +687,9 @@ void App::ApplyNow(int64_t capture, const std::vector<NewTask>& items, const std
     UpdateHook();
   }
   if (ui_.mode == Mode::Panel) {
-    const Task& f = made.front();
-    const LocalTime now = clock_->Now();
-    ui_.tab = IsTodayScope(f, now) ? Tab::Today : (f.hasDay || f.hasDue) ? Tab::Upcoming : Tab::All;
+    Task f = made.front();
+    RollRepeat(f, now.day);
+    ui_.tab = IsTodayScope(f, now) ? Tab::Today : !f.repeat && (f.hasDay || f.hasDue) ? Tab::Upcoming : Tab::All;
     ui_.revealId = firstId;
   }
   ShowFlash(addedLabel, error, true, error ? 6000 : 5000);
@@ -737,6 +746,9 @@ void App::OnAiMessage(WPARAM wp, LPARAM lp) {
   } else {
     // Claude couldn't sort it: keep the whole capture as one Inbox task for today.
     items = {{Trim(cap.text).substr(0, 500), kInboxId, true, clock_->Now().day, false, 0}};
+    // "every day by 9am" is still understood without it.
+    if (const ParsedCapture p = ParseCapture(store_, cap.text, clock_->Now().day); p.repeat && p.title.size() <= 500)
+      items = {TypedTask(p, clock_->Now().day)};
     switch (r->error) {
       case AiError::NotInstalled: label = L"In Inbox \u00b7 set up Claude Code"; break;
       case AiError::SignedOut: label = L"In Inbox \u00b7 sign in to Claude Code"; break;
@@ -803,6 +815,7 @@ bool App::EditTask(int id, int fields, const std::function<void(Task&)>& change,
   change(next);
   next.setBy |= fields;
   next.aiSet &= ~fields;  // no longer a guess
+  RollRepeat(next, clock_->Now().day);
   EditKeepsPlace(next, *live, clock_->Now());
   if (!db_.UpdateTask(next)) {
     ShowFlash(L"Couldn't save that change", true, false, 3000);
@@ -864,10 +877,32 @@ enum : UINT {
   kTmDueToday, kTmDueTomorrow, kTmDueWeek, kTmDueNextWeek, kTmDueMonth, kTmDuePick, kTmDueNone,
   kTmUrgAuto, kTmUrgYes, kTmUrgNo,
   kTmEdit, kTmDelete, kTmUp, kTmDown, kTmAutoOrder,
+  kTmRepeatNever, kTmRepeatDaily, kTmRepeatWeekdays, kTmRepeatDay,  // + 0 Monday .. 6 Sunday
   kTmList = 3100,  // + category index
 };
 
+void AddRepeatItems(HMENU m, const Task& t) {
+  const UINT radio = MFT_RADIOCHECK;
+  AppendMenuW(m, MF_STRING | radio | (!t.repeat ? MF_CHECKED : 0), kTmRepeatNever, L"Never");
+  AppendMenuW(m, MF_STRING | radio | (t.repeat == kEveryDay ? MF_CHECKED : 0), kTmRepeatDaily, L"Every day");
+  AppendMenuW(m, MF_STRING | radio | (t.repeat == kWeekdays ? MF_CHECKED : 0), kTmRepeatWeekdays, L"Weekdays");
+  AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  const wchar_t* const days[] = {L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday", L"Sunday"};
+  for (int i = 0; i < 7; ++i)
+    AppendMenuW(m, MF_STRING | (t.repeat >> i & 1 ? MF_CHECKED : 0), kTmRepeatDay + i, days[i]);
+}
+
 void AddDeadlineItems(HMENU m, const Task& t, const LocalTime& now) {
+  if (t.repeat) {  // the day comes from the repeat; only the time is a choice
+    if (t.hasDue) {
+      const std::wstring cur = RepeatLabel(t.repeat) + (t.hasDueTime ? L", by " + FormatClock(t.dueMinute) : L"");
+      AppendMenuW(m, MF_STRING | MF_GRAYED, 0, cur.c_str());
+      AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
+    AppendMenuW(m, MF_STRING, kTmDuePick, L"Set a time\u2026");
+    if (t.hasDue) AppendMenuW(m, MF_STRING, kTmDueNone, L"No deadline");
+    return;
+  }
   if (t.hasDue) {
     std::wstring cur = L"Due " + FormatDate(t.dueDay, L"ddd, MMM d");
     if (t.hasDueTime) cur += L", " + FormatClock(t.dueMinute);
@@ -1006,8 +1041,9 @@ void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
   HMENU due = deadlineOnly ? m : priorityOnly ? nullptr : CreatePopupMenu();
   if (due) AddDeadlineItems(due, t, now);
   if (part == MenuPart::All) {
-    HMENU pri = CreatePopupMenu(), urg = CreatePopupMenu(), list = CreatePopupMenu();
+    HMENU pri = CreatePopupMenu(), urg = CreatePopupMenu(), list = CreatePopupMenu(), rep = CreatePopupMenu();
     addPriority(pri);
+    AddRepeatItems(rep, t);
     Task autoT = t;
     autoT.urgency = kUrgencyAuto;
     const std::wstring autoLabel = L"Automatic \u2014 " + UrgencyReason(autoT, now);
@@ -1021,6 +1057,8 @@ void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(pri), (std::wstring(L"Priority\t") + priName).c_str());
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(due),
                 (L"Deadline\t" + (t.hasDue ? DeadlineLabel(t, now) : std::wstring(L"None"))).c_str());
+    AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(rep),
+                (L"Repeat\t" + (t.repeat ? RepeatLabel(t.repeat) : std::wstring(L"Never"))).c_str());
     AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(urg),
                 (std::wstring(L"Urgency\t") + (IsUrgent(t, now) ? L"Urgent" : L"Not urgent")).c_str());
     const Category* cat = store_.CategoryById(t.category);
@@ -1039,6 +1077,10 @@ void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
   const UINT cmd = TrackMenu(m, pt);
   DestroyMenu(m);  // destroys the submenus too
 
+  auto setRepeat = [&](int days) {
+    EditTask(id, kSetWhen, [&](Task& x) { x.repeat = days; if (days) x.day = x.dueDay = now.day; },
+             days ? L"Repeats: " + RepeatLabel(days) : std::wstring(L"Doesn\u2019t repeat"));
+  };
   auto setDue = [&](const wchar_t* words, const wchar_t* label) {
     int64_t d = 0;
     if (!ReadDayWords(words, now.day, d)) return;
@@ -1063,12 +1105,16 @@ void App::ShowTaskMenu(int id, MenuPart part, const POINT* at) {
     case kTmUrgYes: EditTask(id, kSetUrgency, [](Task& x) { x.urgency = kUrgent; }, L"Marked urgent"); break;
     case kTmUrgNo: EditTask(id, kSetUrgency, [](Task& x) { x.urgency = kNotUrgent; }, L"Marked not urgent"); break;
     case kTmDelete: DeleteTask(id); break;
+    case kTmRepeatNever: setRepeat(0); break;
+    case kTmRepeatDaily: setRepeat(kEveryDay); break;
+    case kTmRepeatWeekdays: setRepeat(kWeekdays); break;
     case kTmUp: MoveRow(id, -1); break;
     case kTmDown: MoveRow(id, +1); break;
     case kTmAutoOrder: ResetOrder(); break;
     case kTmDuePick:
     case kTmEdit: OpenEditor(id); break;
     default:
+      if (cmd >= kTmRepeatDay && cmd < kTmRepeatDay + 7) setRepeat(t.repeat ^ (1 << (cmd - kTmRepeatDay)));
       if (cmd >= kTmList && cmd < kTmList + store_.categories.size()) {
         const Category c = store_.categories[cmd - kTmList];
         EditTask(id, kSetCategory, [&](Task& x) { x.category = c.id; }, L"Moved to " + c.name);

@@ -635,7 +635,8 @@ static void TestClaudeParsing() {
     const LocalTime at = At(today, 14, 0);
     Task t;
     t.hasDue = true, t.dueDay = today, t.hasDueTime = true, t.dueMinute = 17 * 60, t.createdDay = today - 3;
-    CHECK(DeadlineLabel(t, at).rfind(L"Due ", 0) == 0 && UrgencyReason(t, at) == L"Urgent: due today");
+    CHECK(DeadlineLabel(t, at).rfind(L"Due ", 0) == 0 && UrgencyReason(t, at) == L"Becomes urgent at 3:00 PM");
+    CHECK(UrgencyReason(t, At(today, 15, 0)) == L"Urgent: due today");
     t.dueMinute = 13 * 60;
     CHECK(DeadlineLabel(t, at).rfind(L"Overdue since", 0) == 0 && UrgencyReason(t, at) == L"Urgent: past its deadline");
     t.hasDueTime = false, t.dueDay = today - 2;
@@ -870,7 +871,8 @@ static void TestUndoAndMigration() {
                        "ALTER TABLE tasks DROP COLUMN start_day; ALTER TABLE tasks DROP COLUMN priority; "
                        "ALTER TABLE tasks DROP COLUMN urgency; ALTER TABLE tasks DROP COLUMN set_by; "
                        "ALTER TABLE tasks DROP COLUMN ai_set; ALTER TABLE tasks DROP COLUMN place; "
-                       "ALTER TABLE tasks DROP COLUMN lane; ALTER TABLE tasks DROP COLUMN place_lane; PRAGMA user_version = 1;",
+                       "ALTER TABLE tasks DROP COLUMN lane; ALTER TABLE tasks DROP COLUMN place_lane; "
+                       "ALTER TABLE tasks DROP COLUMN repeat_days; PRAGMA user_version = 1;",
                        nullptr, nullptr, nullptr) == SQLITE_OK);
     sqlite3_close(raw);
     Db db;
@@ -1148,6 +1150,131 @@ static Task Due(int64_t createdDay, int64_t dueDay, int priority = kMedium) {
   return t;
 }
 
+static void TestRepeat() {
+  const int64_t mon = DaysFromCivil(2026, 12, 21);
+  Store s;
+  s.AddCategory(L"Health", 0);
+  // Every day by 9: one copy that comes back.
+  Task& v = s.Add(L"Vitamins", 1);
+  v.hasDue = true, v.dueDay = mon, v.hasDueTime = true, v.dueMinute = 9 * 60, v.repeat = kEveryDay, v.priority = kLow;
+  const int id = v.id;
+  s.Roll(mon);
+  CHECK(Lane(*s.Find(id), At(mon, 6, 59)) == 2 && Lane(*s.Find(id), At(mon, 7, 0)) == 0);  // Low too
+  CHECK(Lane(*s.Find(id), At(mon, 23, 0)) == 0 && IsPastDue(*s.Find(id), At(mon, 23, 0)));  // missed: stays in Now
+  s.Roll(mon + 1);
+  CHECK(!IsPastDue(*s.Find(id), At(mon + 1, 0, 5)) && s.Find(id)->dueDay == mon + 1);  // never piles up
+  s.SetDone(id, true, mon + 1);
+  s.Roll(mon + 1);
+  CHECK(s.Find(id)->done && DailyProgress(s, At(mon + 1, 12, 0)).done == 1);
+  CHECK(Completed(s, At(mon + 1, 12, 0), Tab::Today).size() == 1);
+  s.Roll(mon + 9);  // PC off for a week
+  CHECK(!s.Find(id)->done && s.Find(id)->dueDay == mon + 9 && IsTodayScope(*s.Find(id), At(mon + 9, 8, 0)));
+  // Weekdays: gone from Today at the weekend, still in All, never in Upcoming.
+  s.Find(id)->repeat = kWeekdays, s.Find(id)->dueDay = mon + 5;
+  s.Roll(mon + 5);
+  const LocalTime sat = At(mon + 5, 10, 0);
+  CHECK(s.Find(id)->dueDay == mon + 7 && !IsTodayScope(*s.Find(id), sat));
+  CHECK(BuildGroups(s, sat, Tab::Today, 0).empty() && BuildGroups(s, sat, Tab::Upcoming, 0).empty() &&
+        BuildGroups(s, sat, Tab::All, 0).size() == 1 && DailyProgress(s, sat).total == 0);
+  s.Roll(mon + 6);
+  CHECK(!IsTodayScope(*s.Find(id), At(mon + 6, 23, 30)));  // urgent nearby doesn't pull it forward
+  // One that starts later waits for its first day.
+  Task later;
+  later.repeat = kEveryDay, later.hasDue = true, later.dueDay = mon + 1;
+  RollRepeat(later, mon);
+  CHECK(later.dueDay == mon + 1 && !IsTodayScope(later, At(mon, 9, 0)) && IsTodayScope(later, At(mon + 1, 9, 0)));
+  // A task with no day gets one; a period is dropped.
+  Task& n = s.Add(L"Stretch", 0);
+  n.repeat = 1 << 2, n.hasStart = true, n.startDay = mon;
+  RollRepeat(n, mon);
+  CHECK(n.hasDay && n.day == mon + 2 && !n.hasStart);
+  CHECK(RepeatLabel(1) == L"Every Monday" && RepeatLabel(kEveryDay) == L"Every day" && RepeatLabel(21) == L"Mon, Wed, Fri");
+  // Where you dragged it holds again the next day, after pressing let it rise.
+  Task& p = *s.Find(id);
+  p.repeat = kEveryDay, p.priority = kMedium, p.dueDay = mon;
+  s.Roll(mon);
+  p.place = 1, p.placeLane = 2;
+  CHECK(Placed(p, At(mon, 6, 0)) && !Placed(p, At(mon, 8, 0)));
+  s.Roll(mon + 1);
+  CHECK(Placed(*s.Find(id), At(mon + 1, 6, 0)));
+
+  // Planned times press as well; "not urgent" by hand still wins.
+  Task call;
+  call.hasDay = call.hasTime = true, call.day = mon, call.minute = 15 * 60;
+  CHECK(AutoLane(call, At(mon, 12, 59)) == 2 && AutoLane(call, At(mon, 13, 0)) == 0 && AutoLane(call, At(mon, 16, 0)) == 0);
+  CHECK(!IsUrgent(call, At(mon, 14, 0)));  // it's near, not urgent: no chip
+  call.urgency = kNotUrgent;
+  CHECK(AutoLane(call, At(mon, 14, 0)) == 2);
+  // Once urgent, a long period's timed deadline never goes quiet again on its last day.
+  Task big = Due(mon - 14, mon);
+  big.hasDueTime = true, big.dueMinute = 17 * 60;
+  CHECK(IsUrgent(big, At(mon - 1, 20, 0)) && IsUrgent(big, At(mon, 0, 5)));
+
+  // Typed words, read without AI.
+  auto parse = [&](const wchar_t* t) { return ParseCapture(s, t, mon); };
+  ParsedCapture c = parse(L"Take vitamins every day by 9am");
+  CHECK(c.title == L"Take vitamins" && c.repeat == kEveryDay && c.hasDue && c.hasDueTime && c.dueMinute == 540 && !c.Explicit());
+  c = parse(L"#health Every weekday stretch at 7:30 am");
+  CHECK(c.title == L"stretch" && c.category == 1 && c.repeat == kWeekdays && c.hasTime && c.minute == 450 && !c.hasDue);
+  c = parse(L"Gym every Mon, Wed and Friday 6pm");
+  CHECK(c.title == L"Gym" && c.repeat == 21 && c.hasTime && c.minute == 18 * 60);
+  c = parse(L"Journal daily");
+  CHECK(c.title == L"Journal" && c.repeat == kEveryDay && !c.hasTime && !c.hasDue);
+  c = parse(L"Water plants before 8 pm every Sunday");
+  CHECK(c.title == L"Water plants" && c.repeat == 64 && c.dueMinute == 20 * 60);
+  c = parse(L"Do 5 pushups every day");
+  CHECK(c.title == L"Do 5 pushups" && c.repeat == kEveryDay && !c.hasTime);
+  for (const wchar_t* t : {L"Review daily report", L"Pay rent every month", L"Bins every other day", L"every day", L"Read every page"})
+    CHECK(parse(t).repeat == 0 && parse(t).title == t);
+
+  // Stored and read back.
+  const std::wstring path = TempDbPath(L"repeat");
+  RemoveDb(path);
+  {
+    Db db;
+    CHECK(db.Open(path));
+    const int64_t cap = db.SaveCapture(L"x", CaptureSource::Typed);
+    std::vector<Task> made;
+    CHECK(db.ApplyCapture(cap, {TypedTask(parse(L"Vitamins every weekday by 9am"), mon)}, &made) && made.size() == 1 &&
+          made[0].repeat == kWeekdays && made[0].dueMinute == 540);
+    Task t = made[0];
+    t.repeat = 5;
+    CHECK(db.UpdateTask(t) && db.DeleteTask(t.id) && db.RestoreTask(t));
+    Store back;
+    CHECK(db.Load(back) && back.tasks.size() == 1 && back.tasks[0].repeat == 5);
+  }
+  RemoveDb(path);
+
+  // From the AI: only when the note says so, and only real weekdays.
+  AiItem it;
+  it.title = L"Vitamins", it.repeat = kEveryDay;
+  std::vector<AiItem> items{it};
+  KeepStated(items, L"vitamins daily");
+  CHECK(items[0].repeat == kEveryDay && ToNewTasks(items, s)[0].repeat == kEveryDay);
+  KeepStated(items, L"vitamins on monday");
+  CHECK(items[0].repeat == 0);
+  // A real answer from Claude, plus one with a junk day and a deadline time but no day.
+  const std::wstring note = L"Take vitamins every day by 9am, water the plants every Monday, and call James tomorrow at 3";
+  AiResult r = ReadClaudeOutput(Envelope(
+      R"({"items":[{"title":"Take vitamins","category":"Personal","sure":true,"date":null,"time":null,"priority":"medium",)"
+      R"("urgent":false,"start":null,"due":"2026-12-22","due_time":"09:00","repeat":["mon","tue","wed","thu","fri","sat","sun"]},)"
+      R"({"title":"Water the plants","category":"Personal","sure":true,"date":"2026-12-28","time":null,"priority":"medium",)"
+      R"("urgent":false,"start":null,"due":null,"due_time":null,"repeat":["mon"]},)"
+      R"({"title":"Call James","category":"Personal","sure":true,"date":"2026-12-23","time":"15:00","priority":"medium",)"
+      R"("urgent":false,"start":null,"due":null,"due_time":null,"repeat":[]},)"
+      R"({"title":"Vitamins","category":"Personal","sure":true,"date":null,"time":null,"priority":"medium",)"
+      R"("urgent":false,"start":null,"due":null,"due_time":"09:00","repeat":["tue","someday",3]}]})"), At(mon + 1, 8, 0));
+  KeepStated(r.items, note);
+  CHECK(r.error == AiError::None && r.items.size() == 4 && Grounded(r.items, note));
+  if (r.items.size() == 4) {
+    const std::vector<NewTask> t = ToNewTasks(r.items, s);
+    CHECK(t[0].repeat == kEveryDay && t[0].hasDue && t[0].dueDay == mon + 1 && t[0].hasDueTime && t[0].dueMinute == 540);
+    CHECK(t[1].repeat == 1 && t[1].hasDay && t[1].day == mon + 7 && !t[1].hasDue);
+    CHECK(t[2].repeat == 0 && t[2].day == mon + 2 && t[2].minute == 15 * 60);
+    CHECK(t[3].repeat == 2 && t[3].hasDue && t[3].dueDay == mon + 1 && t[3].dueMinute == 540);
+  }
+}
+
 static void TestPriorities() {
   LocalTime now{20000, 10 * 3600, 0};  // day 20000, 10:00
   const int64_t d = now.day;
@@ -1174,7 +1301,8 @@ static void TestPriorities() {
   timed.dueMinute = 9 * 60;                       // 9:00 today, now 10:00
   CHECK(IsPastDue(timed, now) && Rank(timed, now) == 1);
   timed.dueMinute = 17 * 60;
-  CHECK(!IsPastDue(timed, now) && Rank(timed, now) == 3);  // due 5 PM today, Medium -> urgent+medium
+  CHECK(!IsPastDue(timed, now) && Rank(timed, now) == 6);  // due 5 PM: not pressing yet at 10:00
+  CHECK(Rank(timed, At(d, 15, 0)) == 3);                   // 2 hours before, it is
   Task done = Due(d - 3, d - 1);
   done.done = true;
   CHECK(!IsPastDue(done, now) && !IsUrgent(done, now));
@@ -1315,6 +1443,7 @@ int wmain(int argc, wchar_t** argv) {
   TestAiSetup();
   TestUpdate();
   TestPriorities();
+  TestRepeat();
   std::printf("%d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

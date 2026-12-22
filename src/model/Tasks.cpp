@@ -75,6 +75,10 @@ void Store::Remove(int id) {
   tasks.erase(std::remove_if(tasks.begin(), tasks.end(), [id](const Task& t) { return t.id == id; }), tasks.end());
 }
 
+void Store::Roll(int64_t today) {
+  for (auto& t : tasks) RollRepeat(t, today);
+}
+
 void Store::SetDone(int id, bool done, int64_t today) {
   if (Task* t = Find(id)) {
     t->done = done;
@@ -101,6 +105,34 @@ Task& Store::Put(const Task& t) {
   return tasks.back();
 }
 
+static int WeekdayMon0(int64_t day) { return static_cast<int>(((day + 3) % 7 + 7) % 7); }  // Monday = 0
+
+bool RepeatsOn(int repeat, int64_t day) { return (repeat >> WeekdayMon0(day)) & 1; }
+
+void RollRepeat(Task& t, int64_t today) {
+  t.repeat &= kEveryDay;
+  if (!t.repeat) return;
+  if (t.done && t.doneDay != today) t.done = false, t.doneDay = 0;
+  int64_t day = std::max({today, t.hasDay ? t.day : 0, t.hasDue ? t.dueDay : 0});
+  while (!RepeatsOn(t.repeat, day)) ++day;
+  if (!t.hasDay && !t.hasDue) t.hasDay = true;  // it always has a day to come back on
+  if (t.hasDay) t.day = day;
+  if (t.hasDue) t.dueDay = day;
+  t.hasStart = false, t.startDay = 0;  // each day stands alone: no longer period
+}
+
+std::wstring RepeatLabel(int repeat) {
+  static const wchar_t* const full[] = {L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday", L"Sunday"};
+  if (repeat == kEveryDay) return L"Every day";
+  if (repeat == kWeekdays) return L"Weekdays";
+  if (repeat == kWeekends) return L"Weekends";
+  std::wstring s;
+  int n = 0, last = 0;
+  for (int i = 0; i < 7; ++i)
+    if (repeat >> i & 1) s += (n++ ? L", " : L"") + std::wstring(full[i], 3), last = i;
+  return n == 1 ? std::wstring(L"Every ") + full[last] : s;
+}
+
 int64_t DueAt(const Task& t) { return t.dueDay * 1440 + (t.hasDueTime ? t.dueMinute : 1439); }
 int64_t NowAt(const LocalTime& now) { return now.day * 1440 + now.Minute(); }
 
@@ -111,27 +143,42 @@ int64_t PeriodStartDay(const Task& t) {
   return t.createdDay ? std::min(t.createdDay, t.hasDue ? t.dueDay : t.createdDay) : (t.hasDue ? t.dueDay : 0);
 }
 
-int64_t UrgentFromDay(const Task& t) {
-  if (!t.hasDue || t.urgency != kUrgencyAuto) return 0;
+// The minute Auto urgency begins, for a task with a deadline.
+static int64_t UrgentAt(const Task& t) {
+  if (t.repeat) return t.hasDueTime ? DueAt(t) - kSoonMinutes : t.dueDay * 1440;
   const int64_t span = std::max<int64_t>(0, t.dueDay - PeriodStartDay(t));
   const int64_t lead = std::clamp<int64_t>((span + 3) / 4, 1, 3);  // a quarter of the period, 1..3 days
-  return t.dueDay - lead;
+  // Short and with a time: it presses near that time, not from the evening before.
+  if (lead == 1 && t.hasDueTime) return DueAt(t) - kSoonMinutes;
+  return (t.dueDay - lead) * 1440;
+}
+
+int64_t UrgentFromDay(const Task& t) {
+  if (!t.hasDue || t.urgency != kUrgencyAuto) return 0;
+  return UrgentAt(t) / 1440;
+}
+
+bool TimeIsNear(const Task& t, const LocalTime& now) {
+  if (t.done) return false;
+  const int64_t soon = NowAt(now) + kSoonMinutes;
+  return (t.hasDue && t.hasDueTime && DueAt(t) <= soon) || (t.hasDay && t.hasTime && t.day * 1440 + t.minute <= soon);
 }
 
 bool IsUrgent(const Task& t, const LocalTime& now) {
   if (t.done) return false;
   if (t.urgency == kUrgent) return true;
   if (t.urgency == kNotUrgent || !t.hasDue) return false;
-  if (t.dueDay <= now.day) return true;  // due today, or past
-  return now.day >= UrgentFromDay(t);    // from `lead` days before the deadline
+  return NowAt(now) >= UrgentAt(t);
 }
 
 int Rank(const Task& t, const LocalTime& now) {
   if (IsPastDue(t, now)) return 1;
-  const bool urgent = IsUrgent(t, now);
+  // A planned time coming up presses as much as a deadline does, whatever the priority.
+  const bool near = t.urgency != kNotUrgent && TimeIsNear(t, now);
+  const bool urgent = near || IsUrgent(t, now);
   switch (t.priority) {
     case kHigh: return urgent ? 2 : 4;
-    case kLow: return urgent ? 5 : 7;
+    case kLow: return near ? 3 : urgent ? 5 : 7;
     default: return urgent ? 3 : 6;
   }
 }
@@ -152,7 +199,7 @@ bool RankBefore(const Task& a, const Task& b, const LocalTime& now) {
 
 float PeriodProgress(const Task& t, const LocalTime& now) {
   // Only while the period is running: once it's due today or overdue, the chip says it all.
-  if (!t.hasDue || t.done || t.dueDay <= now.day) return -1.f;
+  if (!t.hasDue || t.done || t.repeat || t.dueDay <= now.day) return -1.f;
   const int64_t from = PeriodStartDay(t) * 1440, to = DueAt(t);
   if (to - from < 2 * 1440 || NowAt(now) < from) return -1.f;  // too short, or not started, to show
   return std::clamp(static_cast<float>(NowAt(now) - from) / static_cast<float>(to - from), 0.f, 1.f);
@@ -177,12 +224,13 @@ std::wstring UrgencyReason(const Task& t, const LocalTime& now) {
   if (t.urgency == kNotUrgent) return L"Marked not urgent";
   if (!t.hasDue) return L"No deadline, so never urgent on its own";
   if (IsPastDue(t, now)) return L"Urgent: past its deadline";
-  if (t.dueDay <= now.day) return L"Urgent: due today";
   const int64_t from = UrgentFromDay(t);
-  if (now.day >= from) {
+  if (NowAt(now) >= UrgentAt(t)) {
+    if (t.dueDay <= now.day) return L"Urgent: due today";
     const int64_t left = t.dueDay - now.day;
     return L"Urgent: " + std::to_wstring(left) + (left == 1 ? L" day left" : L" days left");
   }
+  if (from <= now.day) return L"Becomes urgent at " + FormatClock(static_cast<int>(UrgentAt(t) % 1440));
   return L"Becomes urgent " + (from == now.day + 1 ? std::wstring(L"tomorrow") : FormatDate(from, L"dddd"));
 }
 
@@ -198,6 +246,7 @@ const Task* CapsuleTask(const Store& s, const LocalTime& now) {
 // Today: planned for today or earlier, due today or overdue, urgent, or inside an explicit period.
 bool IsTodayScope(const Task& t, const LocalTime& now) {
   if (t.done) return false;
+  if (t.repeat) return (t.hasDue ? t.dueDay : t.day) <= now.day;  // only on its own days
   if (t.hasDay && t.day <= now.day) return true;
   if (t.hasDue && t.dueDay <= now.day) return true;
   if (t.hasStart && t.startDay <= now.day) return true;
@@ -302,7 +351,7 @@ static std::vector<Group> ByPriority(const std::vector<const Task*>& items, cons
 
 // The day a task belongs to in Upcoming: its plan, else its deadline.
 static bool UpcomingDay(const Task& t, const LocalTime& now, int64_t& day) {
-  if (t.done || IsTodayScope(t, now)) return false;
+  if (t.done || t.repeat || IsTodayScope(t, now)) return false;  // a daily task would fill every day here
   if (t.hasDay) day = t.day;
   else if (t.hasDue) day = t.dueDay;
   else return false;
@@ -472,8 +521,6 @@ std::wstring Trim(const std::wstring& s) {
   while (b > a && std::iswspace(s[b - 1])) --b;
   return s.substr(a, b - a);
 }
-
-static int WeekdayMon0(int64_t day) { return static_cast<int>(((day + 3) % 7 + 7) % 7); }  // Monday = 0
 
 bool ReadDayWords(const std::wstring& raw, int64_t today, int64_t& day) {
   std::wstring w = Lower(Trim(raw));
@@ -732,6 +779,81 @@ std::vector<TagSpan> FindTags(const Store& s, const std::wstring& text, int64_t 
   return spans;
 }
 
+// A weekday by name: "monday", "mondays", "mon", "tues"; -1 otherwise.
+static int WeekdayNamed(std::wstring w) {
+  static const wchar_t* const names[] = {L"monday", L"tuesday", L"wednesday", L"thursday", L"friday", L"saturday", L"sunday"};
+  if (w.size() > 6 && w.back() == L's') w.pop_back();
+  for (int i = 0; i < 7; ++i)
+    if (w.size() >= 3 && std::wstring(names[i]).rfind(w, 0) == 0) return i;
+  return -1;
+}
+
+// Takes "every day", "every weekday", "every Mon and Thu" or a closing "daily" out of the title, with the
+// time that goes with it: "by 9am" is a deadline, "at 9am" a plan. Anything else stays as written.
+static void ReadRepeat(ParsedCapture& p, int64_t today) {
+  std::vector<std::wstring> raw, w;
+  for (size_t i = 0; i < p.title.size();) {
+    while (i < p.title.size() && std::iswspace(p.title[i])) ++i;
+    size_t j = i;
+    while (j < p.title.size() && !std::iswspace(p.title[j])) ++j;
+    if (j > i) {
+      raw.push_back(p.title.substr(i, j - i));
+      std::wstring k = Lower(raw.back());
+      while (!k.empty() && (k.back() == L',' || k.back() == L'.' || k.back() == L';')) k.pop_back();
+      w.push_back(k);
+    }
+    i = j;
+  }
+  const auto prep = [&](size_t i) { return i < w.size() && (w[i] == L"by" || w[i] == L"before" || w[i] == L"at"); };
+  int days = 0;
+  size_t from = 0, to = 0;
+  for (size_t i = 0; i < w.size() && !days; ++i) {
+    from = i, to = i + 1;
+    if ((w[i] == L"every" || w[i] == L"each") && i + 1 < w.size()) {
+      const std::wstring& n = w[i + 1];
+      to = i + 2;
+      if (n == L"day") days = kEveryDay;
+      else if (n == L"weekday" || n == L"weekdays") days = kWeekdays;
+      else if (n == L"weekend" || n == L"weekends") days = kWeekends;
+      else if (int d = WeekdayNamed(n); d >= 0) {
+        days = 1 << d;
+        while (to < w.size()) {  // ", Wed and Fri"
+          const size_t at = to + (w[to] == L"and" || w[to] == L"&" ? 1 : 0);
+          if (at >= w.size() || (d = WeekdayNamed(w[at])) < 0) break;
+          days |= 1 << d, to = at + 1;
+        }
+      }
+    } else if ((w[i] == L"daily" || w[i] == L"weekdays") && i > 0 && (i + 1 == w.size() || prep(i + 1))) {
+      days = w[i] == L"daily" ? kEveryDay : kWeekdays;
+    }
+  }
+  if (!days) return;
+  raw.erase(raw.begin() + from, raw.begin() + to);
+  w.erase(w.begin() + from, w.begin() + to);
+
+  // Its time: after by/before/at anywhere, or standing right where the phrase was ("every day 9am").
+  bool timed = false, due = false;
+  int minute = 0;
+  for (size_t i = 0; i < w.size() && !timed; ++i) {
+    const bool pre = prep(i);
+    if (!pre && i != from) continue;
+    const size_t at = pre ? i + 1 : i;
+    for (size_t n = 2; n >= 1 && !timed; --n) {
+      if (at + n > w.size() || !ReadClock(n == 2 ? w[at] + w[at + 1] : w[at], minute)) continue;
+      timed = true, due = pre && w[i] != L"at";
+      raw.erase(raw.begin() + i, raw.begin() + at + n);
+    }
+  }
+  std::wstring title;
+  for (auto& x : raw) title += (title.empty() ? L"" : L" ") + x;
+  while (!title.empty() && (title.back() == L',' || title.back() == L';')) title.pop_back();
+  if (title.empty()) return;  // nothing left to do: keep the words
+  p.title = title;
+  p.repeat = days;
+  if (due) p.hasDue = true, p.dueDay = today, p.hasDueTime = true, p.dueMinute = minute;
+  else if (timed) p.hasTime = true, p.minute = minute;
+}
+
 ParsedCapture ParseCapture(const Store& s, const std::wstring& text, int64_t today) {
   ParsedCapture p;
   p.title = Trim(text);
@@ -753,6 +875,7 @@ ParsedCapture ParseCapture(const Store& s, const std::wstring& text, int64_t tod
       }
     }
   }
+  if (today) ReadRepeat(p, today);
   return p;
 }
 

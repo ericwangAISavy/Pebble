@@ -35,6 +35,7 @@ struct NewTask {
   int urgency = 0;   // Urgency
   int setBy = 0;     // SetBy bits set by you (explicit tags count as yours)
   int aiSet = 0;     // SetBy bits the AI filled in
+  int repeat = 0;    // weekdays it repeats on (Task::repeat)
 };
 
 // A typed capture ("#work Review PR !high ^fri") as a row: what you typed counts as set by you.
@@ -42,7 +43,7 @@ NewTask TypedTask(const ParsedCapture& p, int64_t today);
 
 class Db {
  public:
-  static constexpr int kSchemaVersion = 5;
+  static constexpr int kSchemaVersion = 6;
 
   Db() = default;
   Db(const Db&) = delete;

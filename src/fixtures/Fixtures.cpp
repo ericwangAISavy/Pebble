@@ -78,6 +78,13 @@ void LoadFixture(Store& s, FixtureKind kind, int64_t today) {
     due(L"Plan the team offsite", c.work, today + 28, today, kMedium);
     Task& tax = s.Add(L"Sort out tax documents", c.personal);
     tax.priority = kHigh;
+    // Repeating: later today, already ticked, and not today (Friday).
+    Task& hours = due(L"Log my hours", c.work, today, today - 9, kMedium);
+    hours.hasDueTime = true, hours.dueMinute = 18 * 60, hours.repeat = kWeekdays;
+    Task& vitamins = due(L"Take vitamins", c.personal, today, today - 9, kMedium);
+    vitamins.hasDueTime = true, vitamins.dueMinute = 9 * 60, vitamins.repeat = kEveryDay;
+    vitamins.done = true, vitamins.doneDay = today;
+    Today(s, L"Water the plants", c.personal, today + 3).repeat = 1;  // every Monday
     return;
   }
 

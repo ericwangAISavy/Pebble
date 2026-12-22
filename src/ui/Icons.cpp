@@ -169,6 +169,19 @@ void IconX(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a, float w) 
   g.Line(cx + s * 0.3f, cy - s * 0.3f, cx - s * 0.3f, cy + s * 0.3f, rgb, a, w);
 }
 
+void IconRepeat(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a, float w) {
+  // A flat loop in two halves, each ending in an arrowhead.
+  const float hw = s * 0.42f, hh = s * 0.28f, r = s * 0.2f, h = s * 0.17f;
+  for (const float d : {1.f, -1.f}) {
+    Path p(g);
+    p.Begin(cx - d * hw, cy + d * s * 0.02f).To(cx - d * hw, cy - d * (hh - r))
+        .Arc(cx - d * (hw - r), cy - d * hh, r, true, false).To(cx + d * hw, cy - d * hh).End();
+    p.Stroke(rgb, a, w);
+    g.Line(cx + d * hw, cy - d * hh, cx + d * (hw - h), cy - d * (hh + h), rgb, a, w);
+    g.Line(cx + d * hw, cy - d * hh, cx + d * (hw - h), cy - d * (hh - h), rgb, a, w);
+  }
+}
+
 void IconRetry(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a, float w) {
   const float r = s * 0.38f;
   const float a0 = -kPi * 0.3f, a1 = a0 + kPi * 1.65f;

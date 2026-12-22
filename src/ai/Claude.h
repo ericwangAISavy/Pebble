@@ -36,6 +36,7 @@ struct AiItem {
   int64_t dueDay = 0;
   bool hasDueTime = false;
   int dueMinute = 0;
+  int repeat = 0;  // weekdays it repeats on (Task::repeat)
 };
 
 struct AiResult {

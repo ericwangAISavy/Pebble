@@ -754,6 +754,10 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
   } else if (!due.empty()) {
     rightX -= 4;
   }
+  if (t.repeat) {  // comes back by itself; kept on a ticked row too, where it matters most
+    IconRepeat(g, rightX - 8, cy, 12, TextTertiary, 1.f, 1.2f);
+    rightX -= 22;
+  }
   const float titleRight = rightX;
   // A period task: a hairline under the title fills as its time passes.
   if (const float p = done ? -1.f : PeriodProgress(t, c.now); p >= 0) {
@@ -810,6 +814,7 @@ void DrawRow(ViewCtx& c, const Task& t, float y, float W, float clipTop, float c
     if (urgent) name += L", urgent";
     if (current) name += L", shown in the capsule";
     if (!due.empty()) name += L", " + due;
+    if (t.repeat) name += L", repeats: " + RepeatLabel(t.repeat);
     AddHit(c, R(row.left, top, row.right, bot), Act::Row, t.id, true, name);
     AddHit(c, R(12, top, pIconX - 11, bot), Act::Check, t.id, false, (done ? L"Mark not done: " : L"Complete ") + t.title);
     if (!done) AddHit(c, R(pIconX - 11, std::max(cy - 13, top), pIconX + 11, std::min(cy + 13, bot)), Act::RowPriority,

@@ -262,7 +262,7 @@ void TaskEditor::Refresh(bool reload) {
   ShowWindow(aiTag_[0], (t->aiSet & kSetPriority) ? SW_SHOWNA : SW_HIDE);
   ShowWindow(aiTag_[1], (t->aiSet & kSetDue) ? SW_SHOWNA : SW_HIDE);
   ShowWindow(aiTag_[2], (t->aiSet & kSetCategory) ? SW_SHOWNA : SW_HIDE);
-  EnableWindow(startEdit_, t->hasDue);  // a period needs a deadline to end at
+  EnableWindow(startEdit_, t->hasDue && !t->repeat);  // a period needs a deadline to end at
   std::wstring listName = L"Inbox";
   for (auto& l : lists)
     if (l.first == t->category) listName = l.second;
@@ -278,9 +278,12 @@ void TaskEditor::SetWhenText(int which) {
   const Task* t = get ? get(id_) : nullptr;
   if (!t) return;
   std::wstring s;
-  if (which == 0 && t->hasDue) s = WhenText(t->dueDay, t->hasDueTime, t->dueMinute);
+  // A repeating task's day follows its repeat, so only its time is shown to edit.
+  if (which == 0 && t->hasDue)
+    s = t->repeat && t->hasDueTime ? FormatClock(t->dueMinute) : WhenText(t->dueDay, t->hasDueTime, t->dueMinute);
   if (which == 1 && t->hasStart) s = WhenText(t->startDay, false, 0);
-  if (which == 2 && t->hasDay) s = WhenText(t->day, t->hasTime, t->minute);
+  if (which == 2 && t->hasDay)
+    s = t->repeat && t->hasTime ? FormatClock(t->minute) : WhenText(t->day, t->hasTime, t->minute);
   const HWND e = which == 0 ? dueEdit_ : which == 1 ? startEdit_ : planEdit_;
   const bool was = loading_;
   loading_ = true;
@@ -312,6 +315,10 @@ void TaskEditor::SetWhenText(int which) {
     const int64_t d = t->day - n.day;
     hint = !t->hasDay ? L"Not planned" : d == 0 ? L"Today" : d == 1 ? L"Tomorrow" : d < 0 ? L"Was planned earlier"
          : L"In " + std::to_wstring(d) + L" days";
+  }
+  if (t->repeat) {
+    if (which == 1) hint = L"Repeats, so it has no period";
+    else if (which == 0 ? t->hasDue : t->hasDay) hint = RepeatLabel(t->repeat);
   }
   SetWindowTextW(hint_[which], hint.c_str());
   InvalidateRect(hint_[which], nullptr, TRUE);
@@ -383,11 +390,12 @@ void TaskEditor::CommitWhen(int which) {
     UpdateHint(which);  // says what it can read; nothing is saved
     return;
   }
+  const std::wstring every = t->repeat ? RepeatLabel(t->repeat) : L"";
   if (which == 0) {
     Apply(kSetDue, [=](Task& x) {
       x.hasDue = true, x.dueDay = day, x.hasDueTime = hasTime, x.dueMinute = hasTime ? minute : 0;
       if (x.hasStart && x.startDay > day) x.hasStart = false;
-    }, L"Due " + FormatDayLabel(day, n.day));
+    }, !t->repeat ? L"Due " + FormatDayLabel(day, n.day) : hasTime ? every + L", by " + FormatClock(minute) : every);
   } else if (which == 1) {
     if (!t->hasDue || day > t->dueDay) {
       SetWindowTextW(hint_[1], t->hasDue ? L"Starts after the deadline" : L"Set a deadline first");
@@ -398,7 +406,7 @@ void TaskEditor::CommitWhen(int which) {
     Apply(kSetStart, [=](Task& x) { x.hasStart = true, x.startDay = day; }, L"Period starts " + FormatDayLabel(day, n.day));
   } else {
     Apply(kSetWhen, [=](Task& x) { x.hasDay = true, x.day = day, x.hasTime = hasTime, x.minute = hasTime ? minute : 0; },
-          L"Planned for " + FormatDayLabel(day, n.day));
+          !t->repeat ? L"Planned for " + FormatDayLabel(day, n.day) : hasTime ? every + L", at " + FormatClock(minute) : every);
   }
 }
 

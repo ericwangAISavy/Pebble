@@ -27,9 +27,11 @@ With urgency set to Auto, a task becomes urgent when either of these is true:
 - its deadline has passed, or is today;
 - the time left is less than a quarter of its period, with a floor of 1 day and a ceiling of 3 days.
 
+A short task (a period of 4 days or less) whose deadline has a time waits instead until **2 hours before it**, so a day full of timed deadlines doesn't fill Now from midnight. A planned time does the same for the lane: the task moves to Now 2 hours before it, whatever its priority, and stays there if missed. "Not urgent" by hand still wins.
+
 Examples:
 - A 2-week project becomes urgent about 3 days before its deadline.
-- A task due tomorrow is urgent from tomorrow morning.
+- A task due tomorrow with no time is urgent from today. Due tomorrow at 5 PM, it is urgent from 3 PM tomorrow.
 - A task with no deadline is never urgent unless you or the AI said so ("ASAP", "urgent").
 
 This mirrors how people feel deadlines: short tasks press late, long projects press earlier. You can always set Urgent or Not urgent by hand, and that choice sticks.
@@ -175,3 +177,14 @@ Existing tasks become Medium, Auto, with no deadline, so nothing changes for the
 4. Hover controls and the right-click menu.
 5. The in-list editor.
 6. Self-test, visual review, then you try it.
+
+## 12. Repeating tasks
+
+A repeating task is an ordinary task with one more field: the weekdays it repeats on (`repeat_days`, schema 6).
+
+- There is only ever one copy. `RollRepeat` puts its plan and deadline on today, or on the next day it repeats, and opens it again if it was ticked on another day. It runs whenever Pebble draws, so nothing has to happen at midnight and a PC that was off catches up by itself.
+- A missed day is left behind: it is late until midnight, then the next one takes its place.
+- It is in Today only on its days, always in All, and never in Upcoming, where a daily task would fill every day.
+- Added after its time has passed ("every day by 9am" at 2 PM), it starts the next day.
+- Set it by typing or saying "every day", "every weekday" or "every Mon and Thu", with "by 9am" (deadline) or "at 9am" (plan), or from the task menu's Repeat.
+- Left out on purpose: monthly and every-other-week repeats, a history of days done, and "just this one" edits.

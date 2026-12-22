@@ -118,7 +118,7 @@ class App {
   void OpenUserData();
   void RecoverPending();
   // Sorting captures with Claude Code: one at a time, in capture order.
-  void ApplyNow(int64_t capture, const std::vector<NewTask>& items, const std::wstring& addedLabel, bool error);
+  void ApplyNow(int64_t capture, std::vector<NewTask> items, const std::wstring& addedLabel, bool error);
   void PumpAi();
   void OnAiMessage(WPARAM wp, LPARAM lp);
   void UndoLast();

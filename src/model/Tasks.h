@@ -44,7 +44,13 @@ struct Task {
   int lane = 0;       // kept in Now (1), Next (2) or Later (3) whatever its rank says; 0 = by rank
   int placeLane = 0;  // the lane its rank gave when placed (0..2): once it becomes more pressing than
                       // that, the placement lets go and it rises by itself
+
+  // Repeats on these weekdays (bit 0 Monday .. bit 6 Sunday; 0 = never). There is only ever one copy: its
+  // plan and deadline sit on today, or on the next day it repeats, and each new day it is open again.
+  int repeat = 0;
 };
+
+constexpr int kEveryDay = 127, kWeekdays = 31, kWeekends = 96;
 
 enum Priority { kLow = 1, kMedium = 2, kHigh = 3 };
 enum Urgency { kUrgencyAuto = 0, kUrgent = 1, kNotUrgent = 2 };
@@ -67,6 +73,7 @@ class Store {
   void Assign(std::vector<Category> cats, std::vector<Task> list);
   Task& Put(const Task& t);  // add a task that already has its stored id
   void Remove(int id);
+  void Roll(int64_t today);  // RollRepeat for every task
 
   std::vector<Category> categories;  // display order
   std::vector<Task> tasks;
@@ -102,6 +109,12 @@ struct ParsedCapture {
   bool urgent = false;
   bool hasDue = false;
   int64_t dueDay = 0;
+  // "every weekday by 9am", "every Monday at 3pm": read here when no AI sorts the note.
+  int repeat = 0;
+  bool hasDueTime = false;
+  int dueMinute = 0;
+  bool hasTime = false;
+  int minute = 0;
   bool Explicit() const { return explicitCategory || explicitTags; }
 };
 
@@ -121,14 +134,25 @@ bool ReadWhen(const std::wstring& words, int64_t today, int64_t& day, bool& hasT
 // The same in words ReadWhen reads back: "Fri Dec 25" or "Fri Dec 25 5:00 PM".
 std::wstring WhenText(int64_t day, bool hasTime, int minute);
 
+bool RepeatsOn(int repeat, int64_t day);
+// Moves a repeating task up to today, or to the next day it repeats (never back: one that starts later
+// keeps its first day), and opens it again when it was
+// finished on another day. A missed day is simply left behind.
+void RollRepeat(Task& t, int64_t today);
+std::wstring RepeatLabel(int repeat);  // "Every day", "Weekdays", "Every Monday", "Mon, Wed, Fri"
+
 // The deadline as an absolute minute (day * 1440 + minute); a deadline without a time is the end of its day.
 int64_t DueAt(const Task& t);
 int64_t NowAt(const LocalTime& now);
 bool IsPastDue(const Task& t, const LocalTime& now);
 int64_t PeriodStartDay(const Task& t);  // the explicit start, else the day it was captured
 // Urgent now? Auto: the deadline is today or past, or less than a quarter of the period is left
-// (never less than 1 day, never more than 3 days before the deadline). Urgent / Not urgent override.
+// (never less than 1 day, never more than 3 days before the deadline). A short one with a time waits
+// until 2 hours before it. Urgent / Not urgent override.
 bool IsUrgent(const Task& t, const LocalTime& now);
+constexpr int kSoonMinutes = 120;
+// Has a time of its own, planned or due, that is at most 2 hours away or already missed.
+bool TimeIsNear(const Task& t, const LocalTime& now);
 // The day Auto urgency begins (0 when it never will: no deadline, or set by hand).
 int64_t UrgentFromDay(const Task& t);
 // 1 Overdue, 2 Urgent+High, 3 Urgent+Medium, 4 High, 5 Urgent+Low, 6 Medium, 7 Low.

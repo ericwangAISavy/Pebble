@@ -267,6 +267,27 @@ int SelfTest::RunShots() {
     });
     a_.ShowTaskMenu(pid, App::MenuPart::Priority, nullptr);
   }
+  // A repeating task: ticked today, then its details.
+  {
+    a_.ui_.completedOpen = true;
+    a_.ui_.scroll = 1e6f;
+    a_.Render();
+    Pump(600);
+    Capture(L"p15-repeating-list");
+    for (auto& task : a_.store_.tasks)
+      if (task.title == L"Log my hours") {
+        a_.OpenEditor(task.id);
+        break;
+      }
+    Pump(500);
+    if (HWND e = a_.editor_.hwnd()) {
+      RECT wr{};
+      GetWindowRect(e, &wr);
+      RECT area{wr.left - 12, wr.top - 12, wr.right + 12, wr.bottom + 12};
+      Capture(L"p16-repeating-details", &area, 200);
+      DestroyWindow(e);
+    }
+  }
   // Settings, each page.
   {
     a_.OpenSettings(SettingsWindow::kGeneral);
@@ -453,8 +474,10 @@ int SelfTest::RunDrag() {
 
   // Alt+Up / Alt+Down.
   a_.ui_.focusAct = Act::Row, a_.ui_.focusArg = deck;
-  SendMessageW(a_.hwnd_, WM_SYSKEYDOWN, VK_UP, 0);
-  Pump(350);
+  for (int i = 0; i < 9 && Lane(*a_.store_.Find(deck), a_.clock_->Now()) != 0; ++i) {  // up through Next, then out of it
+    SendMessageW(a_.hwnd_, WM_SYSKEYDOWN, VK_UP, 0);
+    Pump(350);
+  }
   Check(Lane(*a_.store_.Find(deck), a_.clock_->Now()) == 0, "Alt+Up moves the focused task, into the next group at an end", ListText());
   a_.UndoLast();
   a_.ui_.focusAct = Act::None;
@@ -478,7 +501,8 @@ int SelfTest::RunDrag() {
 
   // An empty lane opens when you drag past the end: leave only Now, then pull a task below it.
   for (auto& t : a_.store_.tasks)
-    if (IsTodayScope(t, a_.clock_->Now()) && Lane(t, a_.clock_->Now()) != 0) t.hasDay = t.hasStart = false;
+    if (IsTodayScope(t, a_.clock_->Now()) && Lane(t, a_.clock_->Now()) != 0)
+      t.hasDay = t.hasStart = t.hasDue = false, t.repeat = 0;
   a_.Render();
   Pump(700);
   Note(ListText());

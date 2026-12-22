@@ -24,6 +24,8 @@ void IconPlus(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a = 1.f, 
 void IconCheck(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a = 1.f, float w = 1.8f);
 void IconChevron(Gfx& g, float cx, float cy, float s, bool down, uint32_t rgb, float a = 1.f, float w = 1.5f);
 void IconX(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a = 1.f, float w = 1.6f);
+// Two arrows chasing each other: comes back on its own.
+void IconRepeat(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a, float w);
 void IconRetry(Gfx& g, float cx, float cy, float s, uint32_t rgb, float a = 1.f, float w = 1.5f);
 void ProgressRing(Gfx& g, float cx, float cy, float r, float fraction, uint32_t rgb, float w = 2.f);
 // The capsule's progress arc: a faint track, then a cyan arc with a soft glow, starting at the top.

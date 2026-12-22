@@ -157,6 +157,16 @@ bool ReadItems(const Json& root, const LocalTime& now, AiResult& r) {
       }
     }
     if (it.hasStart && (!it.hasDue || it.startDay > it.dueDay || it.startDay < now.day - 1)) it.hasStart = false;
+    if (const Json* rep = j.Get(L"repeat"); rep && rep->type == Json::Type::Array) {
+      static const wchar_t* const names[] = {L"mon", L"tue", L"wed", L"thu", L"fri", L"sat", L"sun"};
+      for (const Json& d : rep->items)
+        for (int i = 0; i < 7 && d.IsString(); ++i)
+          if (_wcsicmp(d.s.c_str(), names[i]) == 0) it.repeat |= 1 << i;
+      const Json* dt = j.Get(L"due_time");
+      int m;
+      if (it.repeat && !it.hasDue && dt && dt->IsString() && ParseTime(dt->s, m))  // "by 9am" with no day given
+        it.hasDue = it.hasDueTime = true, it.dueDay = now.day, it.dueMinute = m;
+    }
     r.items.push_back(std::move(it));
   }
   return !r.items.empty();
@@ -227,11 +237,12 @@ std::string JsonQuote(const std::wstring& s) {
 std::string AiSchema() {
   return R"({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":20,)"
          R"("items":{"type":"object","additionalProperties":false,)"
-         R"("required":["title","category","sure","date","time","priority","urgent","start","due","due_time"],)"
+         R"("required":["title","category","sure","date","time","priority","urgent","start","due","due_time","repeat"],)"
          R"("properties":{"title":{"type":"string"},"category":{"type":"string"},"sure":{"type":"boolean"},)"
          R"("date":{"type":["string","null"]},"time":{"type":["string","null"]},)"
          R"("priority":{"type":"string","enum":["high","medium","low"]},"urgent":{"type":"boolean"},)"
-         R"("start":{"type":["string","null"]},"due":{"type":["string","null"]},"due_time":{"type":["string","null"]}}}}}})";
+         R"("start":{"type":["string","null"]},"due":{"type":["string","null"]},"due_time":{"type":["string","null"]},)"
+         R"("repeat":{"type":"array","items":{"type":"string","enum":["mon","tue","wed","thu","fri","sat","sun"]}}}}}}})";
 }
 
 std::string AiSystemPrompt() {
@@ -254,6 +265,10 @@ std::string AiSystemPrompt() {
          "due_time: HH:MM when the deadline has a time; otherwise null. "
          "start: YYYY-MM-DD only when the note says when a period begins (\"from Monday\", \"starting next week\"); "
          "otherwise null. "
+         "repeat: the weekdays it comes back on, only when the note says it repeats: all seven for \"every day\" or "
+         "\"daily\", mon to fri for \"every weekday\", mon for \"every Monday\"; otherwise []. Anything these weekdays "
+         "can't say exactly (monthly, every other week) is []. For a repeating item use its first day from \"today\" "
+         "on as due when it has a deadline (\"every day by 9am\"), else as date; the title leaves out the repeating words. "
          "priority: \"high\" only when the note says it matters (important, critical, top priority, must not miss); "
          "\"low\" only when it says it doesn't (whenever, no rush, someday, low priority, if there's time); "
          "otherwise \"medium\". "
@@ -326,6 +341,7 @@ std::vector<NewTask> ToNewTasks(const std::vector<AiItem>& items, const Store& s
     t.dueMinute = it.dueMinute;
     t.hasStart = it.hasStart && it.hasDue && it.startDay <= it.dueDay;
     t.startDay = it.startDay;
+    t.repeat = it.repeat;
     // What the AI filled in, so the editor can show it as a guess until you change it.
     t.aiSet = (t.category != kInboxId ? kSetCategory : 0) | (t.priority != kMedium ? kSetPriority : 0) |
               (it.urgent ? kSetUrgency : 0) | (t.hasDue ? kSetDue : 0) | (t.hasStart ? kSetStart : 0) |
@@ -681,10 +697,15 @@ void KeepStated(std::vector<AiItem>& items, const std::wstring& note) {
   static const wchar_t* const urgentWords[] = {L"urgent", L"asap", L"a.s.a.p", L"right away", L"right now",
                                                L"immediately", L"emergency", L"straight away", L"at once",
                                                L"top priority", L"critical", nullptr};
+  static const wchar_t* const repeatWords[] = {L"every", L"each", L"daily", L"weekday", L"weekend", L"weekly", L"mondays",
+                                               L"tuesdays", L"wednesdays", L"thursdays", L"fridays", L"saturdays",
+                                               L"sundays", L"nightly", L"repeat", nullptr};
+  const bool repeats = HasWord(n, repeatWords);
   const bool dates = HasWord(n, dateWords), urgent = HasWord(n, urgentWords);
   for (AiItem& it : items) {
     if (!dates) it.hasDay = it.hasTime = it.hasDue = it.hasDueTime = it.hasStart = false;
     if (!urgent) it.urgent = false;
+    if (!repeats) it.repeat = 0;
   }
 }
 
